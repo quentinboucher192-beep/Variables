@@ -3,6 +3,10 @@ project(XSYStudio LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(MSVC)
+  add_compile_options(/utf-8 /W3)
+  add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+endif()
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
@@ -15,6 +19,8 @@ target_include_directories(xsycore PUBLIC src/core)
 # ---------------------------------------------------------------- tests
 add_executable(xsy_tests tests/core_tests.cpp)
 target_link_libraries(xsy_tests PRIVATE xsycore)
+enable_testing()
+add_test(NAME core COMMAND xsy_tests ${CMAKE_SOURCE_DIR}/tests/fixtures/variables.XSY)
 
 # ---------------------------------------------------------------- polices intégrées
 include(cmake/embed_fonts.cmake)
@@ -29,12 +35,13 @@ set(IMGUI_SRC ${IMGUI_DIR}/imgui.cpp ${IMGUI_DIR}/imgui_draw.cpp ${IMGUI_DIR}/im
 
 # ---------------------------------------------------------------- application
 if(WIN32)
+  enable_language(RC)
   add_executable(XSYStudio WIN32 src/app/app.cpp src/app/main_win32.cpp src/app/app.rc ${FONTS_C} ${IMGUI_SRC}
     ${IMGUI_DIR}/backends/imgui_impl_win32.cpp ${IMGUI_DIR}/backends/imgui_impl_dx11.cpp)
   target_link_libraries(XSYStudio PRIVATE xsycore d3d11 dxgi d3dcompiler dwmapi comdlg32 shell32 ole32 imm32)
   target_compile_definitions(XSYStudio PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
   if(MINGW)
-    target_link_options(XSYStudio PRIVATE -static -static-libgcc -static-libstdc++)
+    target_link_options(XSYStudio PRIVATE -municode -static -static-libgcc -static-libstdc++)
     target_link_options(xsy_tests PRIVATE -static -static-libgcc -static-libstdc++)
   endif()
 else()

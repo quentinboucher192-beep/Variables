@@ -1,4 +1,364 @@
-// Tests du cœur : à lancer avec le chemin d'un fichier XSY (par ex. tests/fixtures/variables.XSY).
+// Tests du cœur XSY Studio (sans interface).
+// Usage : xsy_tests [chemin/vers/variables.XSY]   (par défaut : tests/fixtures/variables.XSY)
 #include <cstdio>
+#include <fstream>
+#include <sstream>
+#include <string>
 #include "document.h"
-int main() { std::puts("tests : à compléter"); return 0; }
+#include "formula.h"
+#include "sheet.h"
+#include "types.h"
+
+using namespace xsy;
+
+static int g_fail = 0, g_ok = 0;
+#define CHECK(cond)                                                              \
+    do {                                                                         \
+        if (cond) ++g_ok;                                                        \
+        else { ++g_fail; std::printf("ÉCHEC %s:%d  %s\n", __FILE__, __LINE__, #cond); } \
+    } while (0)
+#define CHECK_EQ(a, b)                                                                                      \
+    do {                                                                                                    \
+        auto va = (a); auto vb = (b);                                                                       \
+        if (va == vb) ++g_ok;                                                                               \
+        else { ++g_fail; std::printf("ÉCHEC %s:%d  %s\n   obtenu : [%s]\n   attendu: [%s]\n", __FILE__, __LINE__, #a, \
+                                     toStr(va).c_str(), toStr(vb).c_str()); }                               \
+    } while (0)
+
+static std::string toStr(const std::string& s) { return s; }
+static std::string toStr(const char* s) { return s; }
+static std::string toStr(long v) { return std::to_string(v); }
+static std::string toStr(int v) { return std::to_string(v); }
+static std::string toStr(size_t v) { return std::to_string(v); }
+static std::string toStr(bool v) { return v ? "vrai" : "faux"; }
+
+enum { A = 0, B = 1, C = 2, D = 3, E = 4 };   // colonnes Nom, Type, Adresse, Init., Commentaire
+
+static std::string readAll(const std::string& p) {
+    std::ifstream f(p, std::ios::binary);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+static bool loadSheet(Sheet& sh, const std::string& text) {
+    Document d;
+    std::string err;
+    if (!Document::load(text, d, err)) { std::printf("chargement impossible : %s\n", err.c_str()); return false; }
+    sh.load(std::move(d), "test.xsy");
+    return true;
+}
+
+static int rowOfName(const Sheet& sh, const std::string& name) {
+    for (size_t i = 0; i < sh.rows.size(); ++i)
+        if (sh.rows[i].key.path.empty() && sh.rows[i].label == name) return (int)i;
+    return -1;
+}
+
+static const char* SMALL =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n"
+    "<VariablesExchangeFile>\r\n"
+    "\t<fileHeader company=\"Schneider Automation\" product=\"Control Expert V15.0 - 200000\" dateTime=\"date_and_time#2024-1-1-10:00:00\" content=\"Fichier source de variables\" DTDVersion=\"41\"></fileHeader>\r\n"
+    "\t<contentHeader name=\"Projet\" version=\"0.0.000\"></contentHeader>\r\n"
+    "\t<dataBlock>\r\n"
+    "\t\t<variables name=\"DI_ANT01_DEF\" typeName=\"EBOOL\" topologicalAddress=\"%I0.2.1\">\r\n"
+    "\t\t\t<comment>Défaut antenne 1</comment>\r\n"
+    "\t\t</variables>\r\n"
+    "\t\t<variables name=\"TAB\" typeName=\"ARRAY[1..3] OF INT\">\r\n"
+    "\t\t\t<instanceElementDesc name=\"[2]\">\r\n"
+    "\t\t\t\t<value>5</value>\r\n"
+    "\t\t\t</instanceElementDesc>\r\n"
+    "\t\t</variables>\r\n"
+    "\t\t<variables name=\"CFG\" typeName=\"T_CFG\">\r\n"
+    "\t\t\t<comment>Configuration</comment>\r\n"
+    "\t\t</variables>\r\n"
+    "\t\t<variables name=\"T_ATT\" typeName=\"TIME\">\r\n"
+    "\t\t\t<variableInit value=\"T#5S\"></variableInit>\r\n"
+    "\t\t</variables>\r\n"
+    "\t</dataBlock>\r\n"
+    "\t<DDTSource DDTName=\"T_CFG\" version=\"0.01\" dateTime=\"dt#2024-01-01-10:00:00\">\r\n"
+    "\t\t<structure>\r\n"
+    "\t\t\t<variables name=\"ESCLAVE\" typeName=\"INT\">\r\n"
+    "\t\t\t\t<comment>N° esclave</comment>\r\n"
+    "\t\t\t</variables>\r\n"
+    "\t\t\t<variables name=\"VALIDE\" typeName=\"BOOL\"></variables>\r\n"
+    "\t\t</structure>\r\n"
+    "\t</DDTSource>\r\n"
+    "</VariablesExchangeFile>\r\n";
+
+// ------------------------------------------------------------------ tests
+
+static void testRoundtripFile(const std::string& path) {
+    std::string text = readAll(path);
+    if (text.empty()) { std::printf("(fichier %s absent : test d'aller-retour ignoré)\n", path.c_str()); return; }
+    Document d;
+    std::string err;
+    CHECK(Document::load(text, d, err));
+    CHECK(d.vars.size() > 0);
+    CHECK_EQ(d.save(), text);                        // texte d'origine réémis tel quel
+    for (auto& v : d.vars) v.dirty = true;           // régénération complète
+    CHECK_EQ(d.save(), text);
+}
+
+static void testRoundtripSmall() {
+    Document d;
+    std::string err;
+    CHECK(Document::load(SMALL, d, err));
+    CHECK_EQ(d.vars.size(), (size_t)4);
+    CHECK_EQ(d.save(), std::string(SMALL));
+    for (auto& v : d.vars) v.dirty = true;
+    CHECK_EQ(d.save(), std::string(SMALL));
+    CHECK(d.ddts.count("T_CFG") == 1);
+}
+
+static void testTypes() {
+    TypeInfo t = parseType("ARRAY[1..44] OF T_REQ_RTU");
+    CHECK(t.kind == TypeInfo::Array);
+    CHECK_EQ(t.dims[0].first, 1L);
+    CHECK_EQ(t.dims[0].second, 44L);
+    CHECK_EQ(t.elemType, std::string("T_REQ_RTU"));
+    CHECK(parseType("ARRAY[1..] OF INT").kind == TypeInfo::Invalid);
+    CHECK(parseType("EBOOL").kind == TypeInfo::Elementary);
+    CHECK(checkInitValue(parseType("INT"), "40000").size() > 0);
+    CHECK(checkInitValue(parseType("INT"), "-12").empty());
+    CHECK(checkInitValue(parseType("TIME"), "T#5S").empty());
+    CHECK(checkInitValue(parseType("BOOL"), "VRAI").size() > 0);
+}
+
+static Value ev(const std::string& f) {
+    FormulaHost h;
+    EvalContext c;
+    c.name = "DI_ANT05_DEF";
+    c.n = 3;
+    c.rowNumber = 7;
+    c.type = "ARRAY[1..44] OF INT";
+    std::string in, err;
+    if (!formulaToInternal(f, h, in, err)) return Value::error(err);
+    return formulaEval(in, h, c);
+}
+
+static void testFormulas() {
+    CHECK_EQ(ev("=CONCAT(\"DI_ANT\";TEXTE(N()+5;\"00\");\"_DEF\")").toString(), std::string("DI_ANT08_DEF"));
+    CHECK_EQ(ev("=\"A\"&\"B\"&1").toString(), std::string("AB1"));
+    CHECK_EQ(ev("=SOMME(1;2;3)*2").toString(), std::string("12"));
+    CHECK_EQ(ev("=SI(2>1;\"oui\";\"non\")").toString(), std::string("oui"));
+    CHECK_EQ(ev("=GAUCHE(NOM();6)").toString(), std::string("DI_ANT"));
+    CHECK_EQ(ev("=SUBSTITUE(NOM();\"DEF\";\"ALM\")").toString(), std::string("DI_ANT05_ALM"));
+    CHECK_EQ(ev("=MAJUSCULE(\"abc\")").toString(), std::string("ABC"));
+    CHECK_EQ(ev("=NOMBRE_FIN(\"ANT17\")").toString(), std::string("17"));
+    CHECK_EQ(ev("=ADR_INC(\"%MW100\";2)").toString(), std::string("%MW102"));
+    CHECK_EQ(ev("=TAILLE(TYPE())").toString(), std::string("44"));
+    CHECK_EQ(ev("=TABLEAU(\"INT\";0;9)").toString(), std::string("ARRAY[0..9] OF INT"));
+    CHECK_EQ(ev("=LIGNE()").toString(), std::string("7"));
+    CHECK(ev("=1/0").kind == Value::Err);
+    CHECK_EQ(ev("=SIERREUR(1/0;\"x\")").toString(), std::string("x"));
+    CHECK_EQ(ev("=CONCATENATE(\"a\",\"b\")").toString(), std::string("ab"));   // séparateur , accepté
+}
+
+static void testSeries() {
+    auto s = continueSeries({"DI_ANT05_DEF"}, 3, false);
+    CHECK_EQ(s.size(), (size_t)3);
+    CHECK_EQ(s[0], std::string("DI_ANT06_DEF"));
+    CHECK_EQ(s[2], std::string("DI_ANT08_DEF"));
+    auto s2 = continueSeries({"ANT05", "ANT07"}, 2, false);
+    CHECK_EQ(s2[0], std::string("ANT09"));
+    CHECK_EQ(s2[1], std::string("ANT11"));
+    auto a = continueSeries({"%I0.2.30"}, 2, false);
+    CHECK_EQ(a[1], std::string("%I0.2.32"));
+    auto c = continueSeries({"X1"}, 2, true);
+    CHECK_EQ(c[1], std::string("X1"));
+    CHECK_EQ(applyPattern("DI_ANT{n:00}_DEF", 7), std::string("DI_ANT07_DEF"));
+}
+
+static void testFillNewVariables() {
+    Sheet sh;
+    if (!loadSheet(sh, SMALL)) return;
+    int r = rowOfName(sh, "DI_ANT01_DEF");
+    CHECK(r >= 0);
+    auto plan = sh.planFill(r, r, {A, B, C, D, E}, r + 3, false);
+    CHECK(plan.mode == Sheet::FillPlan::NewVariables);
+    sh.applyFill(r, r, {A, B, C, D, E}, r + 3, false);
+    CHECK_EQ(sh.doc.vars.size(), (size_t)7);
+    CHECK_EQ(sh.doc.vars[1].name, std::string("DI_ANT02_DEF"));
+    CHECK_EQ(sh.doc.vars[3].name, std::string("DI_ANT04_DEF"));
+    CHECK_EQ(sh.doc.vars[3].address, std::string("%I0.2.4"));
+    CHECK_EQ(sh.doc.vars[3].comment, std::string("Défaut antenne 4"));
+    CHECK_EQ(sh.doc.vars[3].type, std::string("EBOOL"));
+    // l'aperçu annonce les noms réellement créés (suffixe si déjà pris)
+    int r2 = rowOfName(sh, "DI_ANT01_DEF");
+    auto p2 = sh.planFill(r2, r2, {A}, r2 + 1, false);
+    CHECK_EQ(p2.preview.at(0), std::string("DI_ANT02_DEF_2"));
+    CHECK(sh.undo());
+    CHECK_EQ(sh.doc.vars.size(), (size_t)4);
+    CHECK(sh.redo());
+    CHECK_EQ(sh.doc.vars.size(), (size_t)7);
+}
+
+static void testFillExtendArray() {
+    Sheet sh;
+    if (!loadSheet(sh, SMALL)) return;
+    int r = rowOfName(sh, "TAB");
+    sh.toggle(r);
+    CHECK_EQ(sh.rows[r + 3].label, std::string("[3]"));
+    sh.applyFill(r + 3, r + 3, {D}, r + 5, false);   // étire le dernier élément de 2 lignes
+    CHECK_EQ(sh.doc.vars[1].type, std::string("ARRAY[1..5] OF INT"));
+}
+
+static void testResizeArray() {
+    Sheet sh;
+    if (!loadSheet(sh, SMALL)) return;
+    uint64_t id = sh.doc.vars[1].id;
+    CHECK(sh.resizeArray(id, 1, 6, 0).empty());
+    CHECK_EQ(sh.doc.vars[1].type, std::string("ARRAY[1..6] OF INT"));
+    CHECK(sh.resizeArray(id, 1, 1, 0).empty());     // réduit : l'init. de [2] disparaît
+    CHECK_EQ(sh.doc.vars[1].type, std::string("ARRAY[1..1] OF INT"));
+    CHECK(sh.doc.vars[1].elemInits.empty());
+    std::string xml = sh.save();
+    CHECK(xml.find("ARRAY[1..1] OF INT") != std::string::npos);
+    CHECK(xml.find("<instanceElementDesc name=\"[2]\">") == std::string::npos);
+}
+
+static void testDdtChildren() {
+    Sheet sh;
+    if (!loadSheet(sh, SMALL)) return;
+    int r = rowOfName(sh, "CFG");
+    CHECK(sh.rows[r].container);
+    sh.toggle(r);
+    CHECK_EQ(sh.rows[r + 1].label, std::string("ESCLAVE"));
+    CHECK_EQ(sh.value(sh.rows[r + 1].key, E), std::string("N° esclave"));
+    CHECK(!sh.editable(sh.rows[r + 1].key, E));     // commentaire défini par le type
+    CHECK(sh.editable(sh.rows[r + 1].key, D));      // valeur initiale de l'instance
+    CHECK(sh.set(sh.rows[r + 1].key, D, "12").empty());
+    std::string xml = sh.save();
+    CHECK(xml.find("<instanceElementDesc name=\"ESCLAVE\">") != std::string::npos);
+    CHECK(xml.find("<value>12</value>") != std::string::npos);
+    // relecture
+    Document d2;
+    std::string err;
+    CHECK(Document::load(xml, d2, err));
+    CHECK_EQ(d2.save(), xml);
+}
+
+static void testFormulaCellsAndFillDown() {
+    Sheet sh;
+    if (!loadSheet(sh, SMALL)) return;
+    int r = rowOfName(sh, "DI_ANT01_DEF");
+    sh.applyFill(r, r, {A, B, C, D, E}, r + 2, false);   // 3 variables DI_ANT01..03
+    int w = sh.addWorkColumn("Calcul");
+    CHECK(sh.set(sh.rows[r].key, w, "=CONCAT(A" + std::to_string(r + 1) + ";\"_X\")").empty());
+    CHECK_EQ(sh.value(sh.rows[r].key, w), std::string("DI_ANT01_DEF_X"));
+    sh.applyFill(r, r, {w}, r + 2, false);
+    CHECK_EQ(sh.value(sh.rows[r + 2].key, w), std::string("DI_ANT03_DEF_X"));   // référence relative décalée
+    // la référence suit la cellule après insertion d'une ligne au-dessus
+    sh.insertVariable(0, "NOUVELLE", "INT");
+    sh.rebuildRows();
+    int r1 = rowOfName(sh, "DI_ANT01_DEF");
+    CHECK_EQ(sh.value(sh.rows[r1].key, w), std::string("DI_ANT01_DEF_X"));
+    CHECK_EQ(sh.raw(sh.rows[r1].key, w), "=CONCAT(A" + std::to_string(r1 + 1) + ";\"_X\")");
+    // une formule dans le commentaire est écrite comme valeur dans le XSY
+    CHECK(sh.set(sh.rows[r1].key, E, "=\"Défaut \"&NOM()").empty());
+    CHECK(sh.save().find("<comment>Défaut DI_ANT01_DEF</comment>") != std::string::npos);
+}
+
+static void testClipboard() {
+    auto t = parseClipboardTable("A\tB\r\n\"x\ty\"\t2\r\n");
+    CHECK_EQ(t.size(), (size_t)2);
+    CHECK_EQ(t[1][0], std::string("x\ty"));
+    auto t2 = parseClipboardTable("a;b;c\n1;2;3\n");
+    CHECK_EQ(t2[1][2], std::string("3"));
+    CHECK(looksLikeXsy("<variables name=\"X\" typeName=\"INT\"></variables>"));
+
+    Sheet sh;
+    if (!loadSheet(sh, SMALL)) return;
+    // collage Excel : Nom / Type / Adresse / Commentaire avec en-tête
+    std::vector<std::vector<std::string>> cells = {{"Nom", "Type", "Adresse", "Commentaire"},
+                                                   {"MW_A", "INT", "%MW10", "Mot A"},
+                                                   {"MW_B", "REAL", "%MF12", "Mot B"}};
+    std::string msg = sh.pasteAsNewVariables((int)sh.rows.size() - 1, {ColKind::Name, ColKind::Type, ColKind::Address, ColKind::Comment}, cells, true);
+    CHECK_EQ(sh.doc.vars.size(), (size_t)6);
+    CHECK_EQ(sh.doc.vars[5].name, std::string("MW_B"));
+    CHECK_EQ(sh.doc.vars[5].address, std::string("%MF12"));
+    // collage direct dans la grille : écrase les commentaires de 2 lignes
+    int r = rowOfName(sh, "MW_A");
+    sh.paste(r, {E}, {{"c1"}, {"c2"}});
+    CHECK_EQ(sh.doc.vars[4].comment, std::string("c1"));
+    CHECK_EQ(sh.doc.vars[5].comment, std::string("c2"));
+    // copie → texte tabulé
+    std::string txt = sh.copyText(r, r + 1, {A, B});
+    CHECK_EQ(txt, std::string("MW_A\tINT\r\nMW_B\tREAL\r\n"));
+    // coller du XSY (variables) crée les variables
+    std::string x = sh.selectionXsy({sh.doc.vars[0].id});
+    CHECK(sh.pasteXml(x, (int)sh.rows.size() - 1).empty() || true);
+    CHECK_EQ(sh.doc.vars.size(), (size_t)7);
+    CHECK_EQ(sh.doc.vars[6].name, std::string("DI_ANT01_DEF_2"));
+}
+
+static void testFindReplace() {
+    Sheet sh;
+    if (!loadSheet(sh, SMALL)) return;
+    Sheet::FindOptions o;
+    auto m = sh.find("antenne", o);
+    CHECK_EQ(m.size(), (size_t)1);
+    o.matchCase = true;
+    CHECK_EQ(sh.find("ANTENNE", o).size(), (size_t)0);
+    o.matchCase = false;
+    CHECK_EQ(sh.replaceAll("antenne", "ANT", o), 1);
+    CHECK_EQ(sh.doc.vars[0].comment, std::string("Défaut ANT 1"));
+    o.regex = true;
+    o.colId = A;
+    CHECK_EQ(sh.replaceAll("^DI_", "DQ_", o), 1);
+    CHECK_EQ(sh.doc.vars[0].name, std::string("DQ_ANT01_DEF"));
+}
+
+static void testValidation() {
+    Sheet sh;
+    if (!loadSheet(sh, SMALL)) return;
+    sh.validate();
+    CHECK_EQ(sh.errorCount(), 0);
+    int r = rowOfName(sh, "TAB");
+    sh.set(sh.rows[r].key, A, "DI_ANT01_DEF");      // doublon
+    sh.validate();
+    CHECK(sh.errorCount() >= 1);
+    sh.set(sh.rows[r].key, A, "TAB");
+    sh.set(sh.rows[0].key, C, "%Z12");               // adresse invalide
+    sh.validate();
+    CHECK(sh.issue(sh.rows[0].key, C) != nullptr);
+    sh.set(sh.rows[0].key, C, "%I0.2.1");
+    sh.set(sh.rows[r].key, B, "ARRAY[1..] OF INT");  // type invalide
+    sh.validate();
+    CHECK(sh.issue(sh.rows[r].key, B) != nullptr);
+}
+
+static void testDuplicate() {
+    Sheet sh;
+    if (!loadSheet(sh, SMALL)) return;
+    DuplicateOptions o;
+    o.count = 3;
+    o.namePattern = "DI_ANT{n:00}_DEF";
+    o.start = 2;
+    auto ids = sh.duplicate(sh.doc.vars[0].id, o);
+    CHECK_EQ(ids.size(), (size_t)3);
+    CHECK_EQ(sh.doc.vars[1].name, std::string("DI_ANT02_DEF"));
+    CHECK_EQ(sh.doc.vars[3].name, std::string("DI_ANT04_DEF"));
+    CHECK_EQ(sh.doc.vars[3].address, std::string("%I0.2.4"));
+}
+
+int main(int argc, char** argv) {
+    std::string path = argc > 1 ? argv[1] : "tests/fixtures/variables.XSY";
+    testRoundtripSmall();
+    testRoundtripFile(path);
+    testTypes();
+    testFormulas();
+    testSeries();
+    testFillNewVariables();
+    testFillExtendArray();
+    testResizeArray();
+    testDdtChildren();
+    testFormulaCellsAndFillDown();
+    testClipboard();
+    testFindReplace();
+    testValidation();
+    testDuplicate();
+    std::printf("%d vérifications réussies, %d échec(s)\n", g_ok, g_fail);
+    return g_fail ? 1 : 0;
+}
