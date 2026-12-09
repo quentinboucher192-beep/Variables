@@ -4,6 +4,7 @@
 #include <climits>
 #include <cmath>
 #include <regex>
+#include <set>
 #include "xml.h"
 
 namespace xsy {
@@ -495,9 +496,21 @@ Sheet::FillPlan Sheet::planFill(int r0, int r1, const std::vector<int>& colIds, 
         p.mode = FillPlan::NewVariables;
         p.preview = seriesFor(src, COL_NAME, p.count, copyOnly, nullptr, nullptr);
         std::vector<std::string> addr = seriesFor(src, COL_ADDR, p.count, copyOnly, nullptr, nullptr);
+        // mêmes noms que ceux réellement créés : suffixe _2, _3… si le nom existe déjà
+        std::set<std::string> taken;
+        int renamed = 0;
+        for (auto& nm : p.preview) {
+            auto busy = [&](const std::string& n) { return doc.indexOfName(n) >= 0 || taken.count(toUpper(n)); };
+            std::string u = nm;
+            for (int k = 2; busy(u); ++k) u = nm + "_" + std::to_string(k);
+            if (u != nm) ++renamed;
+            taken.insert(toUpper(u));
+            nm = u;
+        }
         std::string first = p.preview.empty() ? "" : p.preview.front(), last = p.preview.empty() ? "" : p.preview.back();
         p.summary = "+" + std::to_string(p.count) + (p.count > 1 ? " variables · " : " variable · ") + first + (p.count > 1 ? " … " + last : "");
         if (!addr.empty() && !addr.front().empty()) p.summary += " · " + addr.front() + (p.count > 1 ? " … " + addr.back() : "");
+        if (renamed) p.summary += " · " + std::to_string(renamed) + (renamed > 1 ? " noms déjà pris → suffixe _2" : " nom déjà pris → suffixe _2");
         return p;
     }
     if (allElems) {
@@ -581,8 +594,7 @@ void Sheet::applyFill(int r0, int r1, const std::vector<int>& colIds, int rTarge
                 long delta = (srcRow >= 0 && dstRow >= 0) ? dstRow - srcRow : (long)(k + 1);
                 std::string f = formulaShift(s.formulas[si], delta, h);
                 auto it = extras.find({src[si].str(), s.col});
-                long n = (it != extras.end() ? it->second.n : 0) + (long)(k / m + 1) * m - (m - 1 - si) + (m - 1 - si);
-                n = (it != extras.end() ? it->second.n : 0) + (long)((k - si) / m + 1) * m;
+                long n = (it != extras.end() ? it->second.n : 0) + (long)((k - si) / m + 1) * m;
                 if (m == 1) n = s.n0 + (long)k + 1;
                 auto& e = extras[{targets[k].str(), s.col}];
                 e.formula = f;

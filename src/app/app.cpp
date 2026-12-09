@@ -57,6 +57,7 @@ struct State {
     bool editing = false;
     bool editFocus = false;
     bool editCaretEnd = false;
+    int editEndFrame = -1;     // image où l'édition s'est terminée (évite qu'Entrée la relance)
     char editBuf[8192] = {0};
     char formulaBuf[8192] = {0};
     std::string formulaFor;
@@ -67,6 +68,12 @@ struct State {
     float selBottomY = 0, selLeftX = 0, selRightX = 0;
     ImRect fillHandle;
     bool fillHandleVisible = false;
+    ImRect selVis;              // contour visible de la sélection (image courante)
+    bool selVisValid = false;
+    ImVec2 handleAt;            // coin bas-droit visible de la dernière ligne sélectionnée
+    bool handleValid = false;
+    bool openCtx = false;
+    bool gridHovered = false;   // une cellule était survolée à l'image précédente
     int scrollToRow = -1;
     int hoverRow = -1, hoverCol = -1;
     float gridTopY = 0, gridBottomY = 0;
@@ -664,6 +671,7 @@ void startEdit(const std::string& initial, bool caretEnd) {
 void commitEdit(int moveRow, int moveCol) {
     if (!st.editing) return;
     st.editing = false;
+    st.editEndFrame = ImGui::GetFrameCount();
     const Row* r = curRow();
     if (!r) return;
     RowKey k = r->key;
@@ -937,12 +945,27 @@ void drawCell(int r, int vi, int colId, const Row& row) {
         ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0);
         ImGui::SetNextItemWidth(w);
         if (st.editFocus) { ImGui::SetKeyboardFocusHere(); st.editFocus = false; }
+        // Tant que le champ n'est pas encore actif (activation à l'image suivante),
+        // les caractères tapés sont ajoutés au tampon pour ne rien perdre.
+        if (ImGui::GetActiveID() != ImGui::GetID("##edit") && ImGui::GetIO().InputQueueCharacters.Size > 0) {
+            ImGuiIO& io = ImGui::GetIO();
+            size_t len = std::strlen(st.editBuf);
+            for (ImWchar c : io.InputQueueCharacters) {
+                if (c < 32) continue;
+                char b[5] = {0};
+                ImTextCharToUtf8(b, c); size_t n = std::strlen(b);
+                if (len + n < sizeof st.editBuf - 1) { std::memcpy(st.editBuf + len, b, n); len += n; }
+            }
+            st.editBuf[len] = 0;
+            io.InputQueueCharacters.resize(0);
+            st.editCaretEnd = true;
+        }
         bool enter = ImGui::InputText("##edit", st.editBuf, sizeof st.editBuf, ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackAlways, editCallback);
         bool esc = ImGui::IsKeyPressed(ImGuiKey_Escape);
         bool tab = ImGui::IsKeyPressed(ImGuiKey_Tab);
         if (enter) commitEdit(1, 0);
         else if (ImGui::IsItemDeactivated()) {
-            if (esc) st.editing = false;
+            if (esc) { st.editing = false; st.editEndFrame = ImGui::GetFrameCount(); }
             else commitEdit(0, tab ? (ImGui::GetIO().KeyShift ? -1 : 1) : 0);
         }
         ImGui::PopStyleVar(2);
@@ -986,7 +1009,7 @@ void drawCell(int r, int vi, int colId, const Row& row) {
             st.dragSel = true;
         } else if (ImGui::IsMouseClicked(1)) {
             if (!inSel(r, vi)) selectCell(r, vi, false);
-            ImGui::OpenPopup("##ctx");
+            st.openCtx = true;   // ouvert au niveau du tableau (même pile d'identifiants que BeginPopup)
         }
     }
 
@@ -1006,11 +1029,19 @@ void drawCell(int r, int vi, int colId, const Row& row) {
 
     // curseur et sélection
     if (r == st.cur.row && vi == st.cur.col) dl->AddRect(rc.Min, rc.Max, C_ACCENT, 0, 0, 2 * S);
-    if (r == selR1() && vi == selC1()) {
-        st.selBottomY = rc.Max.y;
-        float hs = 7 * S;
-        st.fillHandle = ImRect(rc.Max - ImVec2(hs * 0.5f + 1, hs * 0.5f + 1), rc.Max + ImVec2(hs * 0.5f, hs * 0.5f));
-        st.fillHandleVisible = true;
+    if (inSel(r, vi)) {
+        // partie visible de la cellule (la colonne peut être coupée par le défilement horizontal)
+        ImVec2 cmin = dl->GetClipRectMin(), cmax = dl->GetClipRectMax();
+        ImRect vis(ImMax(rc.Min, cmin), ImMin(rc.Max, cmax));
+        if (vis.Min.x < vis.Max.x && vis.Min.y < vis.Max.y) {
+            if (!st.selVisValid) { st.selVis = vis; st.selVisValid = true; }
+            else st.selVis.Add(vis);
+            if (r == selR1() && (!st.handleValid || vis.Max.x > st.handleAt.x)) {
+                st.handleAt = vis.Max;
+                st.handleValid = true;
+                st.selBottomY = rc.Max.y;
+            }
+        }
     }
     if (r == selR1() && vi == selC0()) st.selLeftX = rc.Min.x;
     if (r == selR1() && vi == selC1()) st.selRightX = rc.Max.x;
@@ -1020,6 +1051,7 @@ void gridKeyboard() {
     Sheet& sh = st.sheet;
     ImGuiIO& io = ImGui::GetIO();
     if (st.editing || sh.rows.empty()) return;
+    if (st.editEndFrame == ImGui::GetFrameCount()) return;
     if (ImGui::IsAnyItemActive() || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) return;
     bool ctrl = io.KeyCtrl, shift = io.KeyShift, alt = io.KeyAlt;
     auto pressed = [](ImGuiKey k) { return ImGui::IsKeyPressed(k, true); };
@@ -1117,14 +1149,18 @@ void formulaBar() {
     ImGui::PopFont();
     ImGui::SameLine();
     std::string key = r ? r->key.str() + "#" + std::to_string(curColId()) + "#" + std::to_string(st.sheet.canUndo()) + st.sheet.raw(r->key, curColId()) : "";
-    if (key != st.formulaFor && !ImGui::IsItemActive()) {
+    bool barActive = ImGui::GetActiveID() == ImGui::GetID("##formula");
+    if (st.editing) {   // reflète la saisie en cours dans la cellule
+        std::snprintf(st.formulaBuf, sizeof st.formulaBuf, "%s", st.editBuf);
+        st.formulaFor.clear();
+    } else if (key != st.formulaFor && !barActive) {
         st.formulaFor = key;
         std::snprintf(st.formulaBuf, sizeof st.formulaBuf, "%s", r ? st.sheet.raw(r->key, curColId()).c_str() : "");
     }
     bool editable = r && st.sheet.editable(r->key, curColId());
     ImGui::PushFont(fMono);
     ImGui::SetNextItemWidth(-1);
-    ImGuiInputTextFlags fl = ImGuiInputTextFlags_EnterReturnsTrue | (editable ? 0 : ImGuiInputTextFlags_ReadOnly);
+    ImGuiInputTextFlags fl = ImGuiInputTextFlags_EnterReturnsTrue | (editable && !st.editing ? 0 : ImGuiInputTextFlags_ReadOnly);
     if (ImGui::InputText("##formula", st.formulaBuf, sizeof st.formulaBuf, fl) && editable) {
         std::snprintf(st.editBuf, sizeof st.editBuf, "%s", st.formulaBuf);
         st.editing = true;
@@ -1210,7 +1246,7 @@ void statusBar() {
     int n = (selR1() - selR0() + 1) * (selC1() - selC0() + 1);
     cellBox("Sélection : " + std::to_string(n) + " cellule" + (n > 1 ? "s" : ""), 0, C_TEXT);
     int ne = sh.errorCount(), nw = sh.warningCount();
-    if (ne) cellBox("▲ " + std::to_string(ne) + " ERREUR" + (ne > 1 ? "S" : ""), C_RED, C_WHITE);
+    if (ne) cellBox(std::to_string(ne) + " ERREUR" + (ne > 1 ? "S" : ""), C_RED, C_WHITE);
     if (nw) cellBox(std::to_string(nw) + " avertissement" + (nw > 1 ? "s" : ""), C_AMBER, C_TEXT);
     if (!ne && !nw) cellBox("Aucune erreur", 0, C_TEXT);
     if (!st.msg.empty() && ImGui::GetTime() - st.msgTime < 8) cellBox(st.msg, st.msgError ? C_RED : C_TIP, st.msgError ? C_WHITE : C_TEXT);
@@ -1229,13 +1265,13 @@ void grid() {
     if (st.vis.empty()) { sh.columns[0].visible = true; st.vis.push_back(sh.columns[0].id); }
     clampSel();
     st.hoverRow = -1;
-    st.fillHandleVisible = false;
+    st.selVisValid = st.handleValid = false;
     st.rowH = std::floor(22 * S);
 
     // début de l'étirement (poignée vue à l'image précédente)
     static ImRect lastHandle;
     static bool lastHandleVisible = false;
-    if (!st.filling && lastHandleVisible && lastHandle.Contains(io.MousePos) && ImGui::IsMouseClicked(0) && !st.editing) {
+    if (!st.filling && lastHandleVisible && st.gridHovered && lastHandle.Contains(io.MousePos) && ImGui::IsMouseClicked(0) && !st.editing) {
         st.filling = true;
         st.fillTarget = selR1();
     }
@@ -1308,6 +1344,7 @@ void grid() {
             }
         }
         // menu contextuel des cellules
+        if (st.openCtx) { ImGui::OpenPopup("##ctx"); st.openCtx = false; }
         if (ImGui::BeginPopup("##ctx")) { contextMenuItems(); ImGui::EndPopup(); }
         // défilement automatique pendant un glissement
         if ((st.dragSel || st.filling) && ImGui::IsMouseDown(0)) {
@@ -1316,7 +1353,29 @@ void grid() {
             if (io.MousePos.y < top) ImGui::SetScrollY(std::max(0.0f, ImGui::GetScrollY() - st.rowH));
         }
         st.gridBottomY = ImGui::GetWindowPos().y + ImGui::GetWindowHeight();
+        // contour de la plage sélectionnée + poignée d'étirement, limités à la zone visible
+        ImRect inner = ImGui::GetCurrentTable()->InnerClipRect;
+        ImDrawList* gridDL = ImGui::GetWindowDrawList();
+        st.fillHandleVisible = st.handleValid;
+        if (st.handleValid) {
+            float hs = 7 * S;
+            ImVec2 c(std::min(st.handleAt.x, inner.Max.x - hs * 0.5f - 1), std::min(st.handleAt.y, inner.Max.y - hs * 0.5f - 1));
+            st.fillHandle = ImRect(c - ImVec2(hs * 0.5f + 1, hs * 0.5f + 1), c + ImVec2(hs * 0.5f, hs * 0.5f));
+            st.fillHandleVisible = true;
+        }
         ImGui::EndTable();
+        // dessiné après la fusion des canaux du tableau pour couvrir toutes les colonnes
+        if (st.selVisValid && (selR0() != selR1() || selC0() != selC1())) {
+            gridDL->PushClipRect(inner.Min, inner.Max, false);
+            gridDL->AddRect(st.selVis.Min, st.selVis.Max, C_ACCENT, 0, 0, 2 * S);
+            gridDL->PopClipRect();
+        }
+        if (st.fillHandleVisible && !st.editing) {   // poignée : dans la grille, donc sous les fenêtres et menus
+            gridDL->PushClipRect(inner.Min, inner.Max, false);
+            gridDL->AddRectFilled(st.fillHandle.Min, st.fillHandle.Max, C_TEXT);
+            gridDL->AddRect(st.fillHandle.Min - ImVec2(1, 1), st.fillHandle.Max + ImVec2(1, 1), C_WHITE);
+            gridDL->PopClipRect();
+        }
     }
     ImGui::PopStyleColor();
     ImGui::PopStyleVar();
@@ -1329,9 +1388,7 @@ void grid() {
 
     // poignée d'étirement
     ImDrawList* fg = ImGui::GetForegroundDrawList();
-    if (st.fillHandleVisible && !st.editing) {
-        fg->AddRectFilled(st.fillHandle.Min, st.fillHandle.Max, C_TEXT);
-        fg->AddRect(st.fillHandle.Min - ImVec2(1, 1), st.fillHandle.Max + ImVec2(1, 1), C_WHITE);
+    if (st.fillHandleVisible && !st.editing && st.hoverRow >= 0) {
         if (st.fillHandle.Contains(io.MousePos)) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
             if (!st.filling) ImGui::SetTooltip("Étirer : glisser vers le bas (Ctrl : copier sans incrémenter)");
@@ -1339,6 +1396,7 @@ void grid() {
     }
     lastHandle = st.fillHandle;
     lastHandleVisible = st.fillHandleVisible;
+    st.gridHovered = st.hoverRow >= 0;
     if (st.filling) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
         int count = std::max(0, (int)std::floor((io.MousePos.y - st.selBottomY) / st.rowH + 0.5f));
@@ -1403,7 +1461,10 @@ bool beginModal(const char* name, bool& flag, float width) {
     if (flag) { ImGui::OpenPopup(name); flag = false; }
     ImGui::SetNextWindowSize(ImVec2(width * S, 0), ImGuiCond_Appearing);
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    return ImGui::BeginPopupModal(name, nullptr, ImGuiWindowFlags_NoSavedSettings);
+    ImGui::PushStyleColor(ImGuiCol_Text, v4(C_WHITE));   // titre blanc sur bandeau marine
+    bool open = ImGui::BeginPopupModal(name, nullptr, ImGuiWindowFlags_NoSavedSettings);
+    ImGui::PopStyleColor();
+    return open;
 }
 
 void labelCol(const char* l) {
@@ -1665,7 +1726,10 @@ void findWindow() {
     ImGui::SetNextWindowSize(ImVec2(620 * S, 420 * S), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter() + ImVec2(200 * S, -80 * S), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
     const char* title = st.findReplaceMode ? "Rechercher et remplacer (Ctrl+H)###find" : "Rechercher (Ctrl+F)###find";
-    if (!ImGui::Begin(title, &st.showFind, ImGuiWindowFlags_NoCollapse)) { ImGui::End(); return; }
+    ImGui::PushStyleColor(ImGuiCol_Text, v4(C_WHITE));
+    bool vis = ImGui::Begin(title, &st.showFind, ImGuiWindowFlags_NoCollapse);
+    ImGui::PopStyleColor();
+    if (!vis) { ImGui::End(); return; }
     Sheet& sh = st.sheet;
     labelCol("Rechercher");
     ImGui::SetNextItemWidth(-1);
@@ -1689,9 +1753,9 @@ void findWindow() {
     ImGui::Checkbox("Chercher aussi dans les éléments repliés", &st.findOpt.includeCollapsed);
     if (enter || btn("Rechercher", true)) { runFind(); gotoFind(0); }
     ImGui::SameLine();
-    if (btn("◀ Précédent", false, ImVec2(0, 0), !st.findResults.empty())) gotoFind(st.findIndex - 1);
+    if (btn("← Précédent", false, ImVec2(0, 0), !st.findResults.empty())) gotoFind(st.findIndex - 1);
     ImGui::SameLine();
-    if (btn("Suivant ▶", false, ImVec2(0, 0), !st.findResults.empty())) gotoFind(st.findIndex + 1);
+    if (btn("Suivant →", false, ImVec2(0, 0), !st.findResults.empty())) gotoFind(st.findIndex + 1);
     if (st.findReplaceMode) {
         ImGui::SameLine(0, 16 * S);
         if (btn("Remplacer", false, ImVec2(0, 0), st.findIndex >= 0)) {
@@ -1754,7 +1818,10 @@ void helpWindow() {
     if (!st.showHelp) return;
     ImGui::SetNextWindowSize(ImVec2(920 * S, 600 * S), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
-    if (!ImGui::Begin("Aide — XSY Studio###help", &st.showHelp, ImGuiWindowFlags_NoCollapse)) { ImGui::End(); return; }
+    ImGui::PushStyleColor(ImGuiCol_Text, v4(C_WHITE));
+    bool vis = ImGui::Begin("Aide — XSY Studio###help", &st.showHelp, ImGuiWindowFlags_NoCollapse);
+    ImGui::PopStyleColor();
+    if (!vis) { ImGui::End(); return; }
     const char* sections[] = {"Démarrage rapide", "Raccourcis clavier", "Formules", "Étirer et dupliquer", "Tableaux, DDT et DFB", "Presse-papier et Excel", "Rechercher / remplacer", "Exporter le XSY"};
     ImGui::BeginChild("##hnav", ImVec2(210 * S, 0), ImGuiChildFlags_Borders);
     ImGui::SetNextItemWidth(-1);
