@@ -1,0 +1,1927 @@
+// XSY Studio — interface Dear ImGui, thème ISA-101 (gris neutres, angles droits, couleur réservée aux anomalies).
+#include "app.h"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <set>
+#include <sstream>
+#include "../core/sheet.h"
+#define IMGUI_DEFINE_MATH_OPERATORS
+#include "imgui.h"
+#include "imgui_internal.h"
+#include "platform.h"
+
+extern "C" {
+extern const unsigned char font_sans_regular[];
+extern const unsigned int font_sans_regular_size;
+extern const unsigned char font_sans_semibold[];
+extern const unsigned int font_sans_semibold_size;
+extern const unsigned char font_mono_regular[];
+extern const unsigned int font_mono_regular_size;
+}
+
+using namespace xsy;
+
+namespace app {
+namespace {
+
+// ------------------------------------------------------------------ couleurs ISA-101
+constexpr ImU32 rgb(unsigned v) { return IM_COL32((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF, 255); }
+const ImU32 C_BG = rgb(0xc3c6c9), C_PANEL = rgb(0xd4d6d8), C_FIELD = rgb(0xeeefe9), C_WHITE = rgb(0xffffff),
+            C_TEXT = rgb(0x101418), C_DIM = rgb(0x4a5560), C_LIGHT = rgb(0xf4f5f6), C_DARK = rgb(0x3a3f46),
+            C_MID = rgb(0x7a7f86), C_NAVY = rgb(0x2b3a55), C_STEEL = rgb(0x3e5a7a), C_SEL = rgb(0xb9c7d6),
+            C_ACCENT = rgb(0x22406a), C_RED = rgb(0xb0272d), C_AMBER = rgb(0xe7c36a), C_GRID = rgb(0xc9cbc4),
+            C_TIP = rgb(0xfdf6c8), C_LOCKED = rgb(0xe2e3dd), C_REDTEXT = rgb(0xffffff);
+
+ImVec4 v4(ImU32 c) { return ImGui::ColorConvertU32ToFloat4(c); }
+
+ImFont* fSans = nullptr;
+ImFont* fBold = nullptr;
+ImFont* fMono = nullptr;
+ImFont* fBig = nullptr;
+float S = 1.0f;
+
+// ------------------------------------------------------------------ état
+
+struct Pos { int row = 0, col = 0; };   // col = index dans les colonnes visibles
+
+enum class Pending { None, Open, New, Quit, OpenRecent, PasteXsyHome };
+
+struct State {
+    bool hasSheet = false;
+    Sheet sheet;
+    Pos anchor, cur;
+    bool editing = false;
+    bool editFocus = false;
+    bool editCaretEnd = false;
+    char editBuf[8192] = {0};
+    char formulaBuf[8192] = {0};
+    std::string formulaFor;
+    bool dragSel = false;
+    bool filling = false;
+    bool fillCopy = false;
+    int fillTarget = -1;
+    float selBottomY = 0, selLeftX = 0, selRightX = 0;
+    ImRect fillHandle;
+    bool fillHandleVisible = false;
+    int scrollToRow = -1;
+    int hoverRow = -1, hoverCol = -1;
+    float gridTopY = 0, gridBottomY = 0;
+    float rowH = 22;
+    std::vector<int> vis;                // ids des colonnes visibles
+    int headerCol = -1;                  // colonne du menu d'en-tête
+    std::string msg;
+    bool msgError = false;
+    double msgTime = 0;
+    std::vector<std::string> recent;
+    // dialogues
+    bool openDup = false, openSize = false, openConvert = false, openPasteMap = false, openRename = false, openAttr = false,
+         openAbout = false, openPathPrompt = false, openUnsaved = false, openGoto = false;
+    bool showFind = false, findReplaceMode = false, findFocus = false;
+    bool showHelp = false;
+    int helpSection = 0;
+    char helpSearch[128] = {0};
+    Pending pending = Pending::None;
+    std::string pendingPath;
+    bool quitOk = false;
+    // dialogue « dupliquer × N »
+    uint64_t dupVar = 0;
+    int dupCount = 4;
+    char dupPattern[256] = {0}, dupComment[512] = {0};
+    int dupStart = 1, dupStep = 1, dupAddr = 0;
+    bool dupAttrs = true;
+    // taille du tableau
+    uint64_t sizeVar = 0;
+    int sizeLo = 1, sizeHi = 1, sizeMode = 0;
+    // collage avec correspondance
+    std::vector<std::vector<std::string>> pasteCells;
+    std::vector<int> pasteMap;
+    bool pasteHeader = false;
+    // renommer colonne / attribut
+    int renameCol = -1;
+    char renameBuf[128] = {0};
+    char attrName[128] = {0}, attrValue[128] = {0};
+    char pathBuf[1024] = {0};
+    bool pathForSave = false;
+    // recherche
+    char findBuf[256] = {0}, replBuf[256] = {0};
+    Sheet::FindOptions findOpt;
+    std::vector<Sheet::Match> findResults;
+    int findIndex = -1;
+    char quickBuf[128] = {0};
+} st;
+
+void toast(const std::string& m, bool err = false) {
+    st.msg = m;
+    st.msgError = err;
+    st.msgTime = ImGui::GetTime();
+}
+
+// ------------------------------------------------------------------ dessin ISA-101
+
+void bevel(const ImRect& r, bool raised, ImDrawList* dl = nullptr) {
+    if (!dl) dl = ImGui::GetWindowDrawList();
+    ImU32 tl = raised ? C_LIGHT : C_MID, br = raised ? C_DARK : C_LIGHT;
+    float t = std::max(1.0f, std::floor(1.5f * S));
+    dl->AddRectFilled(r.Min, ImVec2(r.Max.x, r.Min.y + t), tl);
+    dl->AddRectFilled(r.Min, ImVec2(r.Min.x + t, r.Max.y), tl);
+    dl->AddRectFilled(ImVec2(r.Min.x, r.Max.y - t), r.Max, br);
+    dl->AddRectFilled(ImVec2(r.Max.x - t, r.Min.y), r.Max, br);
+}
+
+bool btn(const char* label, bool primary = false, ImVec2 size = ImVec2(0, 0), bool enabled = true) {
+    if (!enabled) ImGui::BeginDisabled();
+    if (primary) ImGui::PushFont(fBold);
+    bool r = ImGui::Button(label, size);
+    if (primary) ImGui::PopFont();
+    ImRect rc(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+    bevel(rc, !ImGui::IsItemActive());
+    if (primary) ImGui::GetWindowDrawList()->AddRect(rc.Min + ImVec2(3 * S, 3 * S), rc.Max - ImVec2(3 * S, 3 * S), C_ACCENT, 0, 0, 1.0f);
+    if (!enabled) ImGui::EndDisabled();
+    return r && enabled;
+}
+
+void sunken(const ImRect& r) { bevel(r, false); }
+
+void textDim(const char* fmt, ...) {
+    ImGui::PushStyleColor(ImGuiCol_Text, v4(C_DIM));
+    va_list a;
+    va_start(a, fmt);
+    ImGui::TextWrappedV(fmt, a);
+    va_end(a);
+    ImGui::PopStyleColor();
+}
+
+void sectionTitle(const char* t) {
+    ImGui::PushFont(fBold);
+    ImGui::TextUnformatted(t);
+    ImGui::PopFont();
+}
+
+void applyTheme() {
+    ImGuiStyle& s = ImGui::GetStyle();
+    s = ImGuiStyle();
+    s.WindowRounding = s.ChildRounding = s.FrameRounding = s.PopupRounding = s.ScrollbarRounding = s.GrabRounding = s.TabRounding = 0;
+    s.WindowBorderSize = 1;
+    s.FrameBorderSize = 1;
+    s.PopupBorderSize = 1;
+    s.ChildBorderSize = 1;
+    s.WindowPadding = ImVec2(8, 8);
+    s.FramePadding = ImVec2(7, 4);
+    s.ItemSpacing = ImVec2(6, 5);
+    s.ItemInnerSpacing = ImVec2(5, 4);
+    s.ScrollbarSize = 16;
+    s.GrabMinSize = 14;
+    s.CellPadding = ImVec2(4, 2);
+    s.WindowTitleAlign = ImVec2(0, 0.5f);
+    s.SeparatorTextBorderSize = 2;
+    ImVec4* c = s.Colors;
+    c[ImGuiCol_Text] = v4(C_TEXT);
+    c[ImGuiCol_TextDisabled] = v4(rgb(0x6a7078));
+    c[ImGuiCol_WindowBg] = v4(C_BG);
+    c[ImGuiCol_ChildBg] = v4(C_BG);
+    c[ImGuiCol_PopupBg] = v4(C_PANEL);
+    c[ImGuiCol_Border] = v4(C_MID);
+    c[ImGuiCol_BorderShadow] = ImVec4(0, 0, 0, 0);
+    c[ImGuiCol_FrameBg] = v4(C_WHITE);
+    c[ImGuiCol_FrameBgHovered] = v4(rgb(0xf7f7f2));
+    c[ImGuiCol_FrameBgActive] = v4(C_WHITE);
+    c[ImGuiCol_TitleBg] = v4(C_NAVY);
+    c[ImGuiCol_TitleBgActive] = v4(C_NAVY);
+    c[ImGuiCol_TitleBgCollapsed] = v4(C_NAVY);
+    c[ImGuiCol_MenuBarBg] = v4(C_PANEL);
+    c[ImGuiCol_ScrollbarBg] = v4(rgb(0xd9dbdc));
+    c[ImGuiCol_ScrollbarGrab] = v4(rgb(0xa3a8ad));
+    c[ImGuiCol_ScrollbarGrabHovered] = v4(rgb(0x8b9096));
+    c[ImGuiCol_ScrollbarGrabActive] = v4(C_MID);
+    c[ImGuiCol_CheckMark] = v4(C_ACCENT);
+    c[ImGuiCol_SliderGrab] = v4(C_STEEL);
+    c[ImGuiCol_SliderGrabActive] = v4(C_ACCENT);
+    c[ImGuiCol_Button] = v4(C_PANEL);
+    c[ImGuiCol_ButtonHovered] = v4(rgb(0xdfe1e3));
+    c[ImGuiCol_ButtonActive] = v4(rgb(0xc8cacd));
+    c[ImGuiCol_Header] = v4(C_STEEL);
+    c[ImGuiCol_HeaderHovered] = v4(C_STEEL);
+    c[ImGuiCol_HeaderActive] = v4(C_ACCENT);
+    c[ImGuiCol_Separator] = v4(C_MID);
+    c[ImGuiCol_ResizeGrip] = v4(C_PANEL);
+    c[ImGuiCol_TableHeaderBg] = v4(C_PANEL);
+    c[ImGuiCol_TableBorderStrong] = v4(C_MID);
+    c[ImGuiCol_TableBorderLight] = v4(C_GRID);
+    c[ImGuiCol_TableRowBg] = v4(C_FIELD);
+    c[ImGuiCol_TableRowBgAlt] = v4(C_FIELD);
+    c[ImGuiCol_TextSelectedBg] = v4(C_SEL);
+    c[ImGuiCol_ModalWindowDimBg] = ImVec4(0.15f, 0.17f, 0.2f, 0.35f);
+    c[ImGuiCol_NavHighlight] = v4(C_ACCENT);
+    c[ImGuiCol_Tab] = v4(C_PANEL);
+    c[ImGuiCol_TabHovered] = v4(rgb(0xdfe1e3));
+    c[ImGuiCol_TabSelected] = v4(C_BG);
+    s.ScaleAllSizes(S);
+}
+
+// Menu : sélection en bleu acier, texte blanc
+bool menuItem(const char* label, const char* shortcut = nullptr, bool selected = false, bool enabled = true) {
+    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, v4(C_STEEL));
+    bool hovered = false;
+    bool r = ImGui::MenuItem(label, shortcut, selected, enabled);
+    hovered = ImGui::IsItemHovered();
+    ImGui::PopStyleColor();
+    if (hovered && enabled) {
+        // texte blanc sur fond acier
+        ImRect rc(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(rc.Min, rc.Max, C_STEEL);
+        ImGuiStyle& s = ImGui::GetStyle();
+        float x = rc.Min.x + (selected ? 0 : 0);
+        dl->AddText(ImVec2(x, rc.Min.y + (rc.GetHeight() - ImGui::GetFontSize()) * 0.5f), C_WHITE, label);
+        if (shortcut) {
+            float w = ImGui::CalcTextSize(shortcut).x;
+            dl->AddText(ImVec2(rc.Max.x - w - s.ItemSpacing.x, rc.Min.y + (rc.GetHeight() - ImGui::GetFontSize()) * 0.5f), C_WHITE, shortcut);
+        }
+        if (selected) {
+            float sz = ImGui::GetFontSize() * 0.5f;
+            ImVec2 p(rc.Max.x - sz * 2 - (shortcut ? ImGui::CalcTextSize(shortcut).x + 2 * s.ItemSpacing.x : s.ItemSpacing.x), rc.Min.y + rc.GetHeight() * 0.5f);
+            dl->AddLine(p + ImVec2(-sz * 0.5f, 0), p + ImVec2(0, sz * 0.5f), C_WHITE, 2);
+            dl->AddLine(p + ImVec2(0, sz * 0.5f), p + ImVec2(sz, -sz * 0.6f), C_WHITE, 2);
+        }
+    }
+    return r;
+}
+
+// ------------------------------------------------------------------ fichiers récents
+
+std::string recentPath() { return plat::configDir() + "/recent.txt"; }
+
+void loadRecent() {
+    st.recent.clear();
+    std::string txt, err;
+    if (!plat::readFile(recentPath(), txt, err)) return;
+    std::istringstream in(txt);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!line.empty()) st.recent.push_back(line);
+    }
+}
+
+void addRecent(const std::string& p) {
+    st.recent.erase(std::remove(st.recent.begin(), st.recent.end(), p), st.recent.end());
+    st.recent.insert(st.recent.begin(), p);
+    if (st.recent.size() > 8) st.recent.resize(8);
+    std::string out;
+    for (auto& r : st.recent) out += r + "\n";
+    std::string err;
+    plat::writeFileAtomic(recentPath(), out, err);
+}
+
+// ------------------------------------------------------------------ ouverture / export
+
+void updateTitle() {
+    if (!st.hasSheet) { plat::setWindowTitle("XSY Studio"); return; }
+    std::string n = st.sheet.filePath.empty() ? "nouveau fichier" : plat::fileName(st.sheet.filePath);
+    plat::setWindowTitle((st.sheet.modified ? "* " : "") + n + " — XSY Studio");
+}
+
+void resetView() {
+    st.anchor = st.cur = Pos{};
+    st.editing = false;
+    st.findResults.clear();
+    st.findIndex = -1;
+    st.quickBuf[0] = 0;
+}
+
+bool loadText(const std::string& text, const std::string& path) {
+    Document d;
+    std::string err;
+    if (!Document::load(text, d, err)) { toast("Fichier illisible : " + err, true); return false; }
+    st.sheet = Sheet();
+    st.sheet.load(std::move(d), path);
+    st.hasSheet = true;
+    resetView();
+    if (!path.empty()) addRecent(path);
+    toast(std::to_string(st.sheet.doc.vars.size()) + " variables chargées · " + std::to_string(st.sheet.doc.ddts.size()) + " DDT · " +
+          std::to_string(st.sheet.doc.dfbs.size()) + " DFB");
+    updateTitle();
+    return true;
+}
+
+void doOpenPath(const std::string& path) {
+    std::string text, err;
+    if (!plat::readFile(path, text, err)) { toast("Impossible d'ouvrir le fichier : " + err, true); return; }
+    loadText(text, path);
+}
+
+void doNew() {
+    st.sheet = Sheet();
+    st.sheet.load(Document::empty(), "");
+    st.hasSheet = true;
+    resetView();
+    st.sheet.insertVariable(0, "NOUVELLE_VAR", "INT");
+    st.sheet.modified = false;
+    updateTitle();
+}
+
+void askPath(bool forSave) {
+    st.pathForSave = forSave;
+    std::snprintf(st.pathBuf, sizeof st.pathBuf, "%s", forSave && !st.sheet.filePath.empty() ? st.sheet.filePath.c_str() : "");
+    st.openPathPrompt = true;
+}
+
+void chooseAndOpen() {
+    if (!plat::hasNativeDialogs()) { askPath(false); return; }
+    std::string p = plat::openFileDialog();
+    if (!p.empty()) doOpenPath(p);
+}
+
+bool exportTo(const std::string& path) {
+    if (st.sheet.errorCount() > 0)
+        toast("Attention : " + std::to_string(st.sheet.errorCount()) + " erreur(s) — Control Expert risque de refuser le fichier.", true);
+    std::string err;
+    if (!plat::writeFileAtomic(path, st.sheet.save(), err)) { toast("Export impossible : " + err, true); return false; }
+    st.sheet.filePath = path;
+    st.sheet.modified = false;
+    addRecent(path);
+    if (st.sheet.errorCount() == 0) toast("Exporté : " + path);
+    updateTitle();
+    return true;
+}
+
+void chooseAndExport() {
+    if (!plat::hasNativeDialogs()) { askPath(true); return; }
+    std::string p = plat::saveFileDialog(st.sheet.filePath.empty() ? "variables.XSY" : st.sheet.filePath);
+    if (!p.empty()) exportTo(p);
+}
+
+void copyXsy() {
+    ImGui::SetClipboardText(st.sheet.save().c_str());
+    toast("Le fichier XSY complet est dans le presse-papier.");
+}
+
+void guardThen(Pending p, const std::string& path = "") {
+    if (st.hasSheet && st.sheet.modified) { st.pending = p; st.pendingPath = path; st.openUnsaved = true; return; }
+    switch (p) {
+        case Pending::Open: chooseAndOpen(); break;
+        case Pending::New: doNew(); break;
+        case Pending::Quit: st.quitOk = true; break;
+        case Pending::OpenRecent: doOpenPath(path); break;
+        case Pending::PasteXsyHome: {
+            const char* c = ImGui::GetClipboardText();
+            std::string t = c ? c : "";
+            if (t.find("<VariablesExchangeFile") != std::string::npos) loadText(t, "");
+            else if (looksLikeXsy(t)) { doNew(); st.sheet.doc.vars.clear(); st.sheet.pasteXml(t, -1); st.sheet.modified = true; updateTitle(); }
+            else if (!t.empty()) {
+                doNew();
+                st.sheet.doc.vars.clear();
+                st.sheet.rebuildRows();
+                st.pasteCells = parseClipboardTable(t);
+                st.pasteMap.assign(st.pasteCells.empty() ? 0 : st.pasteCells[0].size(), 5);
+                for (size_t i = 0; i < st.pasteMap.size() && i < 5; ++i) st.pasteMap[i] = (int)i;
+                st.openPasteMap = true;
+            } else toast("Le presse-papier est vide.", true);
+            break;
+        }
+        default: break;
+    }
+}
+
+// ------------------------------------------------------------------ sélection
+
+int selR0() { return std::min(st.anchor.row, st.cur.row); }
+int selR1() { return std::max(st.anchor.row, st.cur.row); }
+int selC0() { return std::min(st.anchor.col, st.cur.col); }
+int selC1() { return std::max(st.anchor.col, st.cur.col); }
+
+std::vector<int> selColIds() {
+    std::vector<int> ids;
+    for (int c = selC0(); c <= selC1() && c < (int)st.vis.size(); ++c) ids.push_back(st.vis[c]);
+    return ids;
+}
+
+bool inSel(int r, int c) { return r >= selR0() && r <= selR1() && c >= selC0() && c <= selC1(); }
+
+void clampSel() {
+    int nr = (int)st.sheet.rows.size(), nc = (int)st.vis.size();
+    auto cl = [&](Pos& p) { p.row = std::clamp(p.row, 0, std::max(0, nr - 1)); p.col = std::clamp(p.col, 0, std::max(0, nc - 1)); };
+    cl(st.anchor);
+    cl(st.cur);
+}
+
+void selectCell(int r, int c, bool extend) {
+    st.cur = {r, c};
+    if (!extend) st.anchor = st.cur;
+    clampSel();
+    st.scrollToRow = st.cur.row;
+}
+
+std::vector<uint64_t> selectedVarIds() {
+    std::vector<uint64_t> ids;
+    for (int r = selR0(); r <= selR1() && r < (int)st.sheet.rows.size(); ++r) {
+        uint64_t id = st.sheet.rows[r].key.var;
+        if (std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
+    }
+    return ids;
+}
+
+const Row* curRow() { return st.cur.row >= 0 && st.cur.row < (int)st.sheet.rows.size() ? &st.sheet.rows[st.cur.row] : nullptr; }
+int curColId() { return st.cur.col >= 0 && st.cur.col < (int)st.vis.size() ? st.vis[st.cur.col] : 0; }
+
+std::string cellName(int row, int colId) { return columnLetters(colId) + std::to_string(row + 1); }
+
+void selectKey(const RowKey& k, int colId) {
+    st.sheet.revealRow(k);
+    int r = st.sheet.rowOf(k);
+    if (r < 0) return;
+    int c = 0;
+    for (size_t i = 0; i < st.vis.size(); ++i) if (st.vis[i] == colId) c = (int)i;
+    selectCell(r, c, false);
+}
+
+// ------------------------------------------------------------------ commandes
+
+void afterChange() {
+    st.sheet.validate();
+    clampSel();
+    updateTitle();
+}
+
+void cmdUndo() { if (st.sheet.undo()) { toast("Annulé : " + std::string(st.sheet.canRedo() ? "" : "")); afterChange(); } }
+void cmdRedo() { if (st.sheet.redo()) afterChange(); }
+
+void cmdCopy() {
+    ImGui::SetClipboardText(st.sheet.copyText(selR0(), selR1(), selColIds()).c_str());
+    int n = (selR1() - selR0() + 1) * (selC1() - selC0() + 1);
+    toast(std::to_string(n) + " cellule(s) copiée(s) — collez dans Excel ou le Bloc-notes.");
+}
+
+void cmdClear() {
+    st.sheet.checkpoint("Effacer");
+    int skipped = 0;
+    for (int r = selR0(); r <= selR1(); ++r)
+        for (int c : selColIds()) {
+            const Column* col = st.sheet.column(c);
+            if (!st.sheet.editable(st.sheet.rows[r].key, c)) continue;
+            if (col && col->kind == ColKind::Name) { ++skipped; continue; }   // un nom ne peut pas être vide
+            st.sheet.set(st.sheet.rows[r].key, c, "", 0, false);
+        }
+    st.sheet.recalc();
+    afterChange();
+    if (skipped) toast("Les noms ne sont pas effacés (une variable doit avoir un nom).");
+}
+
+void cmdCut() { cmdCopy(); cmdClear(); }
+
+void cmdPaste(bool valuesOnly) {
+    const char* c = ImGui::GetClipboardText();
+    std::string t = c ? c : "";
+    if (t.empty()) { toast("Le presse-papier est vide.", true); return; }
+    if (looksLikeXsy(t)) { toast(st.sheet.pasteXml(t, st.cur.row)); afterChange(); return; }
+    auto cells = parseClipboardTable(t);
+    std::vector<int> cols;
+    for (size_t i = st.cur.col; i < st.vis.size(); ++i) cols.push_back(st.vis[i]);
+    std::string r = st.sheet.paste(st.cur.row, cols, cells, valuesOnly);
+    if (!r.empty()) toast(r);
+    else toast(std::to_string(cells.size()) + " ligne(s) collée(s).");
+    afterChange();
+}
+
+void cmdPasteMapped() {
+    const char* c = ImGui::GetClipboardText();
+    std::string t = c ? c : "";
+    st.pasteCells = parseClipboardTable(t);
+    if (st.pasteCells.empty()) { toast("Le presse-papier est vide.", true); return; }
+    size_t nc = 0;
+    for (auto& r : st.pasteCells) nc = std::max(nc, r.size());
+    st.pasteMap.assign(nc, 5);
+    for (size_t i = 0; i < nc && i < 5; ++i) st.pasteMap[i] = (int)i;
+    st.pasteHeader = false;
+    st.openPasteMap = true;
+}
+
+void cmdInsertRow(bool above) {
+    const Row* r = curRow();
+    if (!r) { st.sheet.checkpoint("Insérer"); st.sheet.insertVariable((int)st.sheet.doc.vars.size()); afterChange(); return; }
+    st.sheet.checkpoint("Insérer une ligne");
+    if (!r->key.path.empty() && r->isIndex && r->depth == 1) {
+        std::string e = st.sheet.insertArrayElement(r->key.var, r->index, !above);
+        if (!e.empty()) toast(e, true);
+    } else {
+        int vi = st.sheet.doc.indexOf(r->key.var);
+        uint64_t id = st.sheet.insertVariable(above ? vi : vi + 1);
+        selectKey(RowKey{id, ""}, 0);
+    }
+    afterChange();
+}
+
+void cmdDeleteRows() {
+    const Row* r = curRow();
+    if (!r) return;
+    if (!r->key.path.empty()) {
+        if (r->isIndex && r->depth == 1) {
+            st.sheet.checkpoint("Supprimer l'élément");
+            std::string e = st.sheet.deleteArrayElement(r->key.var, r->index);
+            if (!e.empty()) toast(e, true);
+            afterChange();
+        } else toast("Un champ de DDT ou un paramètre de DFB ne se supprime pas ici.", true);
+        return;
+    }
+    std::vector<uint64_t> ids;
+    for (int i = selR0(); i <= selR1(); ++i)
+        if (st.sheet.rows[i].key.path.empty()) ids.push_back(st.sheet.rows[i].key.var);
+    st.sheet.checkpoint("Supprimer");
+    st.sheet.deleteVariables(ids);
+    toast(std::to_string(ids.size()) + " variable(s) supprimée(s) — Ctrl+Z pour annuler.");
+    afterChange();
+}
+
+void cmdDuplicate() {
+    std::vector<uint64_t> ids;
+    for (int i = selR0(); i <= selR1(); ++i)
+        if (st.sheet.rows[i].key.path.empty()) ids.push_back(st.sheet.rows[i].key.var);
+    if (ids.empty()) { toast("Sélectionnez des variables (pas des éléments).", true); return; }
+    st.sheet.checkpoint("Dupliquer");
+    uint64_t last = 0;
+    for (auto it = ids.rbegin(); it != ids.rend(); ++it) {
+        DuplicateOptions o;
+        o.count = 1;
+        auto made = st.sheet.duplicate(*it, o);
+        if (!made.empty() && !last) last = made.back();
+    }
+    afterChange();
+    toast(std::to_string(ids.size()) + " variable(s) dupliquée(s).");
+}
+
+void openDupDialog() {
+    const Row* r = curRow();
+    if (!r) return;
+    const Variable* v = st.sheet.doc.find(r->key.var);
+    if (!v) return;
+    st.dupVar = v->id;
+    // motif proposé : le dernier nombre du nom devient {n:00…}
+    size_t p, l;
+    long long num;
+    std::string pat = v->name;
+    if (lastNumber(v->name, p, l, num)) {
+        pat = v->name.substr(0, p) + "{n" + (v->name[p] == '0' || l > 1 ? ":" + std::string(l, '0') : "") + "}" + v->name.substr(p + l);
+        st.dupStart = (int)num + 1;
+    } else { pat += "_{n}"; st.dupStart = 1; }
+    std::snprintf(st.dupPattern, sizeof st.dupPattern, "%s", pat.c_str());
+    std::string cp = v->comment;
+    if (lastNumber(v->comment, p, l, num)) cp = v->comment.substr(0, p) + "{n}" + v->comment.substr(p + l);
+    std::snprintf(st.dupComment, sizeof st.dupComment, "%s", cp.c_str());
+    st.dupStep = 1;
+    st.dupCount = 4;
+    st.dupAddr = 0;
+    st.dupAttrs = true;
+    st.openDup = true;
+}
+
+void openSizeDialog() {
+    const Row* r = curRow();
+    if (!r) return;
+    const Variable* v = st.sheet.doc.find(r->key.var);
+    TypeInfo t = v ? parseType(v->type) : TypeInfo();
+    if (!v || t.kind != TypeInfo::Array || t.dims.size() != 1) { toast("Placez-vous sur un tableau à une dimension (ou l'un de ses éléments).", true); return; }
+    st.sizeVar = v->id;
+    st.sizeLo = (int)t.dims[0].first;
+    st.sizeHi = (int)t.dims[0].second;
+    st.sizeMode = 0;
+    st.openSize = true;
+}
+
+void cmdFillDown() {
+    int r0 = selR0(), r1 = selR1();
+    if (r1 <= r0) return;
+    st.sheet.checkpoint("Remplir vers le bas");
+    FormulaHost h = st.sheet.host();
+    for (int c : selColIds()) {
+        const RowKey& top = st.sheet.rows[r0].key;
+        std::string f = st.sheet.internalFormula(top, c);
+        std::string v = st.sheet.value(top, c);
+        for (int r = r0 + 1; r <= r1; ++r) {
+            const RowKey& k = st.sheet.rows[r].key;
+            if (!st.sheet.editable(k, c)) continue;
+            if (!f.empty()) st.sheet.setInternalFormula(k, c, formulaShift(f, r - r0, h), r - r0);
+            else st.sheet.set(k, c, v, 0, false);
+        }
+    }
+    st.sheet.recalc();
+    afterChange();
+}
+
+void cmdToggle(bool open) {
+    const Row* r = curRow();
+    if (!r) return;
+    if (r->container && r->expanded != open) { RowKey k = r->key; st.sheet.setExpanded(k, open); selectKey(k, curColId()); }
+    else if (!open && !r->key.path.empty()) {
+        // remonter au parent et le replier
+        auto segs = splitPath(r->key.path);
+        std::string parent;
+        for (size_t i = 0; i + 1 < segs.size(); ++i) parent = joinPath(parent, segs[i]);
+        RowKey pk{r->key.var, parent};
+        st.sheet.setExpanded(pk, false);
+        selectKey(pk, curColId());
+    }
+}
+
+void openFind(bool replace) {
+    st.showFind = true;
+    st.findReplaceMode = replace;
+    st.findFocus = true;
+    if (!st.findBuf[0] && curRow()) {
+        std::string v = st.sheet.value(curRow()->key, curColId());
+        if (v.size() < sizeof st.findBuf && v.find('\n') == std::string::npos) std::snprintf(st.findBuf, sizeof st.findBuf, "%s", v.c_str());
+    }
+}
+
+void runFind() {
+    st.findResults = st.sheet.find(st.findBuf, st.findOpt);
+    st.findIndex = st.findResults.empty() ? -1 : 0;
+}
+
+void gotoFind(int i) {
+    if (st.findResults.empty()) return;
+    st.findIndex = (i % (int)st.findResults.size() + (int)st.findResults.size()) % (int)st.findResults.size();
+    auto& m = st.findResults[st.findIndex];
+    selectKey(m.row, m.col);
+}
+
+// ------------------------------------------------------------------ édition de cellule
+
+void startEdit(const std::string& initial, bool caretEnd) {
+    const Row* r = curRow();
+    if (!r) return;
+    if (!st.sheet.editable(r->key, curColId())) { toast("Cette cellule n'est pas modifiable (champ défini par le type).", true); return; }
+    st.anchor = st.cur;
+    std::snprintf(st.editBuf, sizeof st.editBuf, "%s", initial.c_str());
+    st.editing = true;
+    st.editFocus = true;
+    st.editCaretEnd = caretEnd;
+}
+
+void commitEdit(int moveRow, int moveCol) {
+    if (!st.editing) return;
+    st.editing = false;
+    const Row* r = curRow();
+    if (!r) return;
+    RowKey k = r->key;
+    int col = curColId();
+    std::string before = st.sheet.raw(k, col);
+    if (before != st.editBuf) {
+        st.sheet.checkpoint("Modifier " + cellName(st.cur.row, col));
+        std::string err = st.sheet.set(k, col, st.editBuf);
+        if (!err.empty()) toast(err, true);
+        st.sheet.rebuildRows();
+        afterChange();
+        int nr = st.sheet.rowOf(k);
+        if (nr >= 0) st.cur.row = st.anchor.row = nr;
+    }
+    if (moveRow || moveCol) selectCell(st.cur.row + moveRow, st.cur.col + moveCol, false);
+}
+
+int editCallback(ImGuiInputTextCallbackData* d) {
+    if (st.editCaretEnd) {
+        d->CursorPos = d->BufTextLen;
+        d->SelectionStart = d->SelectionEnd = d->CursorPos;
+        st.editCaretEnd = false;
+    }
+    return 0;
+}
+
+// ------------------------------------------------------------------ menus
+
+void contextMenuItems() {
+    const Row* r = curRow();
+    bool isVar = r && r->key.path.empty();
+    bool isElem = r && !r->key.path.empty() && r->isIndex && r->depth == 1;
+    const Variable* v = r ? st.sheet.doc.find(r->key.var) : nullptr;
+    TypeInfo t = v ? parseType(v->type) : TypeInfo();
+    bool arr1 = v && t.kind == TypeInfo::Array && t.dims.size() == 1;
+    if (menuItem("Couper", "Ctrl+X")) cmdCut();
+    if (menuItem("Copier", "Ctrl+C")) cmdCopy();
+    if (menuItem("Coller", "Ctrl+V")) cmdPaste(false);
+    if (menuItem("Coller les valeurs seules", "Ctrl+Maj+V")) cmdPaste(true);
+    if (menuItem("Coller comme nouvelles variables…", "Ctrl+Alt+V")) cmdPasteMapped();
+    ImGui::Separator();
+    if (menuItem(isElem ? "Insérer un élément au-dessus" : "Insérer une ligne au-dessus", "Ctrl++", false, isVar || isElem)) cmdInsertRow(true);
+    if (menuItem(isElem ? "Insérer un élément en dessous" : "Insérer une ligne en dessous", nullptr, false, isVar || isElem)) cmdInsertRow(false);
+    if (menuItem("Insérer une colonne de travail")) { st.sheet.addWorkColumn(); toast("Colonne de travail ajoutée (non exportée)."); }
+    ImGui::Separator();
+    if (menuItem("Dupliquer", "Ctrl+D", false, isVar)) cmdDuplicate();
+    if (menuItem("Dupliquer × N…", "Ctrl+Maj+D", false, isVar)) openDupDialog();
+    ImGui::Separator();
+    if (menuItem("Changer la taille du tableau…", nullptr, false, arr1)) openSizeDialog();
+    if (menuItem("Convertir en tableau…", nullptr, false, isVar && v && t.kind != TypeInfo::Array)) { st.sizeVar = v->id; st.sizeLo = 1; st.sizeHi = 10; st.openConvert = true; }
+    if (ImGui::BeginMenu("Ajouter un attribut", isVar)) {
+        for (auto& c : st.sheet.columns)
+            if (c.kind == ColKind::Attr && menuItem(c.attrName.c_str())) {
+                st.sheet.checkpoint("Attribut");
+                for (auto id : selectedVarIds()) if (auto* vv = st.sheet.doc.find(id)) if (!vv->attr(c.attrName)) vv->setAttr(c.attrName, "0");
+                afterChange();
+            }
+        if (menuItem("Autre attribut…")) { st.attrName[0] = 0; std::snprintf(st.attrValue, sizeof st.attrValue, "0"); st.openAttr = true; }
+        ImGui::EndMenu();
+    }
+    ImGui::Separator();
+    if (r && r->container) { if (menuItem(r->expanded ? "Replier" : "Déplier", r->expanded ? "Ctrl+←" : "Ctrl+→")) cmdToggle(!r->expanded); }
+    if (menuItem("Remplir vers le bas", "Ctrl+B", false, selR1() > selR0())) cmdFillDown();
+    if (menuItem(isElem ? "Supprimer l'élément" : "Supprimer la ligne", "Ctrl+-", false, isVar || isElem)) cmdDeleteRows();
+}
+
+void headerMenu() {
+    if (!ImGui::BeginPopup("##header")) return;
+    ImGui::PushFont(fBold);
+    ImGui::TextUnformatted("Colonnes affichées");
+    ImGui::PopFont();
+    ImGui::Separator();
+    for (auto& c : st.sheet.columns) {
+        std::string lbl = columnLetters(c.id) + " · " + c.title + (c.kind == ColKind::Name ? " (toujours)" : "");
+        if (menuItem(lbl.c_str(), nullptr, c.visible, c.kind != ColKind::Name)) c.visible = !c.visible;
+    }
+    ImGui::Separator();
+    if (menuItem("Insérer une colonne de travail")) st.sheet.addWorkColumn();
+    const Column* hc = st.sheet.column(st.headerCol);
+    bool work = hc && hc->kind == ColKind::Work;
+    if (menuItem("Renommer la colonne…", nullptr, false, work)) { st.renameCol = st.headerCol; std::snprintf(st.renameBuf, sizeof st.renameBuf, "%s", hc->title.c_str()); st.openRename = true; }
+    if (menuItem("Supprimer la colonne de travail", nullptr, false, work)) { st.sheet.checkpoint("Supprimer la colonne"); st.sheet.removeColumn(st.headerCol); }
+    if (menuItem("Tout afficher")) for (auto& c : st.sheet.columns) c.visible = true;
+    ImGui::EndPopup();
+}
+
+void mainMenu() {
+    if (!ImGui::BeginMainMenuBar()) return;
+    bool hs = st.hasSheet;
+    if (ImGui::BeginMenu("Fichier")) {
+        if (menuItem("Importer un fichier XSY…", "Ctrl+O")) guardThen(Pending::Open);
+        if (menuItem("Coller un XSY / un tableau depuis le presse-papier")) guardThen(Pending::PasteXsyHome);
+        if (menuItem("Nouveau fichier vide", "Ctrl+N")) guardThen(Pending::New);
+        ImGui::Separator();
+        if (menuItem("Exporter le XSY…", "Ctrl+S", false, hs)) chooseAndExport();
+        if (menuItem("Copier le XSY complet", "Ctrl+Maj+C", false, hs)) copyXsy();
+        if (menuItem("Copier les variables sélectionnées en XSY", nullptr, false, hs)) {
+            ImGui::SetClipboardText(st.sheet.selectionXsy(selectedVarIds()).c_str());
+            toast("XSY des variables sélectionnées copié.");
+        }
+        ImGui::Separator();
+        if (ImGui::BeginMenu("Fichiers récents", !st.recent.empty())) {
+            for (auto& r : st.recent) if (menuItem(r.c_str())) { guardThen(Pending::OpenRecent, r); }
+            ImGui::EndMenu();
+        }
+        if (menuItem("Fermer le fichier", nullptr, false, hs)) { if (!st.sheet.modified) st.hasSheet = false; else guardThen(Pending::New); }
+        ImGui::Separator();
+        if (menuItem("Quitter", "Alt+F4")) guardThen(Pending::Quit);
+        ImGui::EndMenu();
+    }
+    if (ImGui::BeginMenu("Édition", hs)) {
+        if (menuItem("Annuler", "Ctrl+Z", false, st.sheet.canUndo())) cmdUndo();
+        if (menuItem("Rétablir", "Ctrl+Y", false, st.sheet.canRedo())) cmdRedo();
+        ImGui::Separator();
+        contextMenuItems();
+        ImGui::Separator();
+        if (menuItem("Rechercher…", "Ctrl+F")) openFind(false);
+        if (menuItem("Remplacer…", "Ctrl+H")) openFind(true);
+        if (menuItem("Tout sélectionner", "Ctrl+A")) { st.anchor = {0, 0}; st.cur = {(int)st.sheet.rows.size() - 1, (int)st.vis.size() - 1}; }
+        ImGui::EndMenu();
+    }
+    if (ImGui::BeginMenu("Affichage", hs)) {
+        if (menuItem("Déplier les variables (1 niveau)")) st.sheet.expandAll(true);
+        if (menuItem("Tout replier")) st.sheet.expandAll(false);
+        ImGui::Separator();
+        if (ImGui::BeginMenu("Colonnes")) {
+            for (auto& c : st.sheet.columns) {
+                std::string lbl = columnLetters(c.id) + " · " + c.title;
+                if (menuItem(lbl.c_str(), nullptr, c.visible, c.kind != ColKind::Name)) c.visible = !c.visible;
+            }
+            ImGui::EndMenu();
+        }
+        ImGui::EndMenu();
+    }
+    if (ImGui::BeginMenu("Formules")) {
+        if (menuItem("Liste des formules disponibles")) { st.showHelp = true; st.helpSection = 2; }
+        if (menuItem("Étirer : mode d'emploi")) { st.showHelp = true; st.helpSection = 3; }
+        ImGui::EndMenu();
+    }
+    if (ImGui::BeginMenu("Aide")) {
+        if (menuItem("Aide rapide", "F1")) { st.showHelp = true; st.helpSection = 0; }
+        if (menuItem("Raccourcis clavier")) { st.showHelp = true; st.helpSection = 1; }
+        if (menuItem("Formules disponibles")) { st.showHelp = true; st.helpSection = 2; }
+        if (menuItem("Étirer et dupliquer")) { st.showHelp = true; st.helpSection = 3; }
+        if (menuItem("Tableaux, DDT et DFB")) { st.showHelp = true; st.helpSection = 4; }
+        ImGui::Separator();
+        if (menuItem("À propos de XSY Studio")) st.openAbout = true;
+        ImGui::EndMenu();
+    }
+    ImGui::EndMainMenuBar();
+}
+
+// ------------------------------------------------------------------ menu principal (accueil)
+
+void homeScreen() {
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(vp->WorkPos);
+    ImGui::SetNextWindowSize(vp->WorkSize);
+    ImGui::Begin("##home", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
+    float W = std::min(980.0f * S, ImGui::GetContentRegionAvail().x - 40 * S);
+    float x0 = (ImGui::GetContentRegionAvail().x - W) * 0.5f + ImGui::GetCursorPosX();
+    ImGui::SetCursorPos(ImVec2(x0, 36 * S));
+    ImGui::BeginGroup();
+    {
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        ImRect box(p, p + ImVec2(W, 92 * S));
+        ImGui::GetWindowDrawList()->AddRectFilled(box.Min, box.Max, C_PANEL);
+        bevel(box, true);
+        ImGui::SetCursorScreenPos(p + ImVec2(22 * S, 16 * S));
+        ImGui::PushFont(fBig);
+        ImGui::TextUnformatted("XSY STUDIO");
+        ImGui::PopFont();
+        ImGui::SetCursorScreenPos(p + ImVec2(22 * S, 56 * S));
+        ImGui::TextUnformatted("Importez un export de variables Control Expert (.XSY), éditez-le comme un tableur, puis exportez-le ou copiez-le.");
+        ImGui::SetCursorScreenPos(ImVec2(p.x, box.Max.y + 18 * S));
+    }
+    float bw = (W - 2 * 14 * S) / 3;
+    ImVec2 bs(bw, 74 * S);
+    auto bigButton = [&](const char* id, const char* title, const char* sub, bool primary) {
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        bool r = ImGui::InvisibleButton(id, bs);
+        bool hov = ImGui::IsItemHovered(), act = ImGui::IsItemActive();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        ImRect rc(p, p + bs);
+        dl->AddRectFilled(rc.Min, rc.Max, hov ? rgb(0xdfe1e3) : C_PANEL);
+        bevel(rc, !act);
+        if (primary) dl->AddRect(rc.Min + ImVec2(5 * S, 5 * S), rc.Max - ImVec2(5 * S, 5 * S), C_ACCENT, 0, 0, 2 * S);
+        dl->AddText(fBold, fBold->FontSize, p + ImVec2(18 * S, 16 * S), C_TEXT, title);
+        dl->AddText(fSans, fSans->FontSize * 0.92f, p + ImVec2(18 * S, 42 * S), C_DIM, sub);
+        return r;
+    };
+    if (bigButton("##imp", "Importer un fichier XSY…", "Ctrl+O · ouvre l'éditeur avec toutes les variables", true)) guardThen(Pending::Open);
+    ImGui::SameLine(0, 14 * S);
+    if (bigButton("##paste", "Coller depuis le presse-papier", "Texte XSY copié, ou tableau Excel / Bloc-notes", false)) guardThen(Pending::PasteXsyHome);
+    ImGui::SameLine(0, 14 * S);
+    if (bigButton("##new", "Nouveau fichier vide", "Ctrl+N · partir d'une grille vierge", false)) guardThen(Pending::New);
+    ImGui::Dummy(ImVec2(0, 10 * S));
+    {
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        ImRect dz(p, p + ImVec2(W, 64 * S));
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(dz.Min, dz.Max, rgb(0xccced1));
+        for (float x = dz.Min.x; x < dz.Max.x; x += 10 * S) {
+            dl->AddLine(ImVec2(x, dz.Min.y), ImVec2(std::min(x + 5 * S, dz.Max.x), dz.Min.y), C_MID, 2 * S);
+            dl->AddLine(ImVec2(x, dz.Max.y), ImVec2(std::min(x + 5 * S, dz.Max.x), dz.Max.y), C_MID, 2 * S);
+        }
+        for (float y = dz.Min.y; y < dz.Max.y; y += 10 * S) {
+            dl->AddLine(ImVec2(dz.Min.x, y), ImVec2(dz.Min.x, std::min(y + 5 * S, dz.Max.y)), C_MID, 2 * S);
+            dl->AddLine(ImVec2(dz.Max.x, y), ImVec2(dz.Max.x, std::min(y + 5 * S, dz.Max.y)), C_MID, 2 * S);
+        }
+        const char* t = "Ou glissez un fichier .XSY dans cette fenêtre";
+        ImVec2 ts = fMono->CalcTextSizeA(fMono->FontSize, FLT_MAX, 0, t);
+        dl->AddText(fMono, fMono->FontSize, ImVec2(dz.GetCenter().x - ts.x / 2, dz.GetCenter().y - ts.y / 2), C_DIM, t);
+        ImGui::Dummy(ImVec2(W, 64 * S));
+    }
+    ImGui::Dummy(ImVec2(0, 8 * S));
+    sectionTitle("FICHIERS RÉCENTS");
+    if (st.recent.empty()) textDim("Aucun fichier ouvert récemment.");
+    else if (ImGui::BeginTable("##recent", 2, ImGuiTableFlags_BordersOuter | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_RowBg, ImVec2(W, 0))) {
+        ImGui::TableSetupColumn("Fichier", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+        ImGui::TableSetupColumn("Dossier", ImGuiTableColumnFlags_WidthStretch, 2.4f);
+        ImGui::TableHeadersRow();
+        for (size_t i = 0; i < st.recent.size(); ++i) {
+            ImGui::TableNextRow(0, 24 * S);
+            ImGui::TableSetColumnIndex(0);
+            ImGui::PushID((int)i);
+            std::string fn = plat::fileName(st.recent[i]);
+            if (ImGui::Selectable(fn.c_str(), false, ImGuiSelectableFlags_SpanAllColumns)) guardThen(Pending::OpenRecent, st.recent[i]);
+            ImGui::PopID();
+            ImGui::TableSetColumnIndex(1);
+            ImGui::PushFont(fMono);
+            ImGui::TextUnformatted(st.recent[i].substr(0, st.recent[i].size() - fn.size()).c_str());
+            ImGui::PopFont();
+        }
+        ImGui::EndTable();
+    }
+    ImGui::Dummy(ImVec2(0, 10 * S));
+    textDim("Compatible avec les exports Control Expert (« Fichier source variables », DTD 41). Les DDT, les DFB et leur code ST sont recopiés tels quels à l'export. Aide : F1.");
+    ImGui::EndGroup();
+    ImGui::End();
+}
+
+// ------------------------------------------------------------------ grille
+
+void drawTriangle(ImDrawList* dl, ImVec2 c, float sz, bool down, ImU32 col) {
+    if (down) dl->AddTriangleFilled(c + ImVec2(-sz, -sz * 0.5f), c + ImVec2(sz, -sz * 0.5f), c + ImVec2(0, sz * 0.6f), col);
+    else dl->AddTriangleFilled(c + ImVec2(-sz * 0.5f, -sz), c + ImVec2(-sz * 0.5f, sz), c + ImVec2(sz * 0.6f, 0), col);
+}
+
+void drawCell(int r, int vi, int colId, const Row& row) {
+    Sheet& sh = st.sheet;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    float w = ImGui::GetContentRegionAvail().x;
+    float h = st.rowH;
+    ImRect rc(p, p + ImVec2(w, h));
+    const Column* col = sh.column(colId);
+    bool editing = st.editing && r == st.cur.row && vi == st.cur.col;
+    bool editable = sh.editable(row.key, colId);
+    const Issue* iss = sh.issue(row.key, colId);
+    bool sel = inSel(r, vi);
+
+    ImU32 bg = editable ? C_FIELD : C_LOCKED;
+    ImU32 fg = editable ? C_TEXT : C_DIM;
+    if (sel) bg = C_SEL;
+    if (iss) { bg = iss->sev == Severity::Error ? C_RED : C_AMBER; fg = iss->sev == Severity::Error ? C_REDTEXT : C_TEXT; }
+    dl->AddRectFilled(rc.Min, rc.Max, bg);
+
+    if (editing) {
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4 * S, (h - ImGui::GetFontSize()) * 0.5f - 1));
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0);
+        ImGui::SetNextItemWidth(w);
+        if (st.editFocus) { ImGui::SetKeyboardFocusHere(); st.editFocus = false; }
+        bool enter = ImGui::InputText("##edit", st.editBuf, sizeof st.editBuf, ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackAlways, editCallback);
+        bool esc = ImGui::IsKeyPressed(ImGuiKey_Escape);
+        bool tab = ImGui::IsKeyPressed(ImGuiKey_Tab);
+        if (enter) commitEdit(1, 0);
+        else if (ImGui::IsItemDeactivated()) {
+            if (esc) st.editing = false;
+            else commitEdit(0, tab ? (ImGui::GetIO().KeyShift ? -1 : 1) : 0);
+        }
+        ImGui::PopStyleVar(2);
+        dl->AddRect(rc.Min, rc.Max, C_ACCENT, 0, 0, 2 * S);
+        return;
+    }
+
+    ImGui::PushID(vi);
+    ImGui::InvisibleButton("##c", ImVec2(std::max(1.0f, w), h), ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
+    bool hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+    ImGui::PopID();
+    if (hovered) { st.hoverRow = r; st.hoverCol = vi; }
+
+    float indent = 0;
+    if (col && col->kind == ColKind::Name) {
+        indent = 6 * S + row.depth * 16 * S;
+        float tx = rc.Min.x + indent;
+        if (row.container) {
+            ImRect tri(ImVec2(tx, rc.Min.y), ImVec2(tx + 14 * S, rc.Max.y));
+            drawTriangle(dl, tri.GetCenter(), 4.0f * S, row.expanded, iss && iss->sev == Severity::Error ? C_WHITE : C_DARK);
+            if (hovered && ImGui::IsMouseClicked(0) && tri.Contains(ImGui::GetIO().MousePos)) {
+                RowKey k = row.key;
+                int keepCol = vi;
+                st.sheet.toggle(r);
+                int nr = st.sheet.rowOf(k);
+                st.anchor = st.cur = {nr < 0 ? r : nr, keepCol};
+                st.dragSel = false;
+                return;
+            }
+        }
+        indent += 16 * S;
+    } else indent = 5 * S;
+
+    // interactions
+    ImGuiIO& io = ImGui::GetIO();
+    if (hovered && !st.filling && !(st.fillHandleVisible && st.fillHandle.Contains(io.MousePos))) {
+        if (ImGui::IsMouseDoubleClicked(0)) { selectCell(r, vi, false); startEdit(sh.raw(row.key, colId), true); }
+        else if (ImGui::IsMouseClicked(0)) {
+            if (st.editing) commitEdit(0, 0);
+            selectCell(r, vi, io.KeyShift);
+            st.dragSel = true;
+        } else if (ImGui::IsMouseClicked(1)) {
+            if (!inSel(r, vi)) selectCell(r, vi, false);
+            ImGui::OpenPopup("##ctx");
+        }
+    }
+
+    // texte
+    std::string text = sh.value(row.key, colId);
+    if (col && col->kind == ColKind::Name && !row.section.empty()) text += "   (" + row.section + ")";
+    bool mono = col && (col->kind == ColKind::Address || col->kind == ColKind::Init || col->kind == ColKind::Type || col->kind == ColKind::Attr);
+    ImFont* f = mono ? fMono : (col && col->kind == ColKind::Name && row.depth == 0 ? fBold : fSans);
+    dl->PushClipRect(rc.Min, rc.Max, true);
+    float ty = rc.Min.y + (h - f->FontSize) * 0.5f;
+    dl->AddText(f, f->FontSize, ImVec2(rc.Min.x + indent, ty), fg, text.c_str());
+    if (sh.isFormula(row.key, colId))
+        dl->AddTriangleFilled(rc.Min, rc.Min + ImVec2(7 * S, 0), rc.Min + ImVec2(0, 7 * S), C_ACCENT);
+    dl->PopClipRect();
+    if (hovered && iss) ImGui::SetTooltip("%s", iss->message.c_str());
+    else if (hovered && col && col->kind == ColKind::Comment && ImGui::CalcTextSize(text.c_str()).x > w - 8) ImGui::SetTooltip("%s", text.c_str());
+
+    // curseur et sélection
+    if (r == st.cur.row && vi == st.cur.col) dl->AddRect(rc.Min, rc.Max, C_ACCENT, 0, 0, 2 * S);
+    if (r == selR1() && vi == selC1()) {
+        st.selBottomY = rc.Max.y;
+        float hs = 7 * S;
+        st.fillHandle = ImRect(rc.Max - ImVec2(hs * 0.5f + 1, hs * 0.5f + 1), rc.Max + ImVec2(hs * 0.5f, hs * 0.5f));
+        st.fillHandleVisible = true;
+    }
+    if (r == selR1() && vi == selC0()) st.selLeftX = rc.Min.x;
+    if (r == selR1() && vi == selC1()) st.selRightX = rc.Max.x;
+}
+
+void gridKeyboard() {
+    Sheet& sh = st.sheet;
+    ImGuiIO& io = ImGui::GetIO();
+    if (st.editing || sh.rows.empty()) return;
+    if (ImGui::IsAnyItemActive() || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) return;
+    bool ctrl = io.KeyCtrl, shift = io.KeyShift, alt = io.KeyAlt;
+    auto pressed = [](ImGuiKey k) { return ImGui::IsKeyPressed(k, true); };
+    int page = 20;
+    auto move = [&](int dr, int dc) { selectCell(st.cur.row + dr, st.cur.col + dc, shift); };
+    if (ctrl && pressed(ImGuiKey_RightArrow)) { cmdToggle(true); return; }
+    if (ctrl && pressed(ImGuiKey_LeftArrow)) { cmdToggle(false); return; }
+    if (pressed(ImGuiKey_UpArrow)) move(-1, 0);
+    if (pressed(ImGuiKey_DownArrow)) move(1, 0);
+    if (pressed(ImGuiKey_LeftArrow)) move(0, -1);
+    if (pressed(ImGuiKey_RightArrow)) move(0, 1);
+    if (pressed(ImGuiKey_PageUp)) move(-page, 0);
+    if (pressed(ImGuiKey_PageDown)) move(page, 0);
+    if (pressed(ImGuiKey_Home)) selectCell(ctrl ? 0 : st.cur.row, 0, shift);
+    if (pressed(ImGuiKey_End)) selectCell(ctrl ? (int)sh.rows.size() - 1 : st.cur.row, (int)st.vis.size() - 1, shift);
+    if (pressed(ImGuiKey_Tab)) move(0, shift ? -1 : 1);
+    if (pressed(ImGuiKey_Enter) || pressed(ImGuiKey_KeypadEnter) || pressed(ImGuiKey_F2)) {
+        const Row* r = curRow();
+        if (r) startEdit(sh.raw(r->key, curColId()), true);
+        return;
+    }
+    if (pressed(ImGuiKey_Delete)) { cmdClear(); return; }
+    if (ctrl && !alt) {
+        if (pressed(ImGuiKey_C)) { if (shift) copyXsy(); else cmdCopy(); }
+        if (pressed(ImGuiKey_X)) cmdCut();
+        if (pressed(ImGuiKey_V)) cmdPaste(shift);
+        if (pressed(ImGuiKey_D)) { if (shift) openDupDialog(); else cmdDuplicate(); }
+        if (pressed(ImGuiKey_B)) cmdFillDown();
+        if (pressed(ImGuiKey_A)) { st.anchor = {0, 0}; st.cur = {(int)sh.rows.size() - 1, (int)st.vis.size() - 1}; }
+        if (pressed(ImGuiKey_Equal) || pressed(ImGuiKey_KeypadAdd)) cmdInsertRow(true);
+        if (pressed(ImGuiKey_Minus) || pressed(ImGuiKey_KeypadSubtract)) cmdDeleteRows();
+        return;
+    }
+    if (ctrl && alt && pressed(ImGuiKey_V)) { cmdPasteMapped(); return; }
+    // frappe directe : commence l'édition
+    if (!ctrl && !alt && io.InputQueueCharacters.Size > 0) {
+        std::string s;
+        for (ImWchar c : io.InputQueueCharacters) {
+            if (c < 32) continue;
+            char buf[5] = {0};
+            ImTextCharToUtf8(buf, c);
+            s += buf;
+        }
+        io.InputQueueCharacters.resize(0);
+        if (!s.empty()) startEdit(s, true);
+    }
+}
+
+void editorToolbar() {
+    if (btn("Ouvrir…")) guardThen(Pending::Open);
+    ImGui::SameLine();
+    if (btn("Exporter XSY…", true)) chooseAndExport();
+    ImGui::SameLine();
+    if (btn("Copier le XSY")) copyXsy();
+    ImGui::SameLine(0, 16 * S);
+    if (btn("Annuler", false, ImVec2(0, 0), st.sheet.canUndo())) cmdUndo();
+    if (ImGui::IsItemHovered() && st.sheet.canUndo()) ImGui::SetTooltip("Ctrl+Z : %s", st.sheet.undoLabel().c_str());
+    ImGui::SameLine();
+    if (btn("Rétablir", false, ImVec2(0, 0), st.sheet.canRedo())) cmdRedo();
+    ImGui::SameLine(0, 16 * S);
+    if (btn("Insérer ligne")) cmdInsertRow(false);
+    ImGui::SameLine();
+    if (btn("Insérer colonne")) { st.sheet.addWorkColumn(); toast("Colonne de travail ajoutée (non exportée)."); }
+    ImGui::SameLine();
+    if (btn("Dupliquer")) cmdDuplicate();
+    ImGui::SameLine();
+    if (btn("Dupliquer × N…")) openDupDialog();
+    ImGui::SameLine();
+    if (btn("Taille du tableau…")) openSizeDialog();
+    ImGui::SameLine(0, 16 * S);
+    if (btn("Déplier")) st.sheet.expandAll(true);
+    ImGui::SameLine();
+    if (btn("Replier")) st.sheet.expandAll(false);
+    ImGui::SameLine(0, 16 * S);
+    if (btn("Rechercher (Ctrl+F)")) openFind(false);
+    ImGui::SameLine();
+    if (btn("Remplacer (Ctrl+H)")) openFind(true);
+}
+
+void formulaBar() {
+    const Row* r = curRow();
+    std::string ref = r ? (selR0() != selR1() || selC0() != selC1()
+                               ? columnLetters(st.vis[selC0()]) + std::to_string(selR0() + 1) + ":" + columnLetters(st.vis[selC1()]) + std::to_string(selR1() + 1)
+                               : cellName(st.cur.row, curColId()))
+                        : "";
+    ImGui::PushFont(fMono);
+    ImGui::SetNextItemWidth(110 * S);
+    char refBuf[64];
+    std::snprintf(refBuf, sizeof refBuf, "%s", ref.c_str());
+    ImGui::InputText("##ref", refBuf, sizeof refBuf, ImGuiInputTextFlags_ReadOnly);
+    ImGui::PopFont();
+    ImGui::SameLine();
+    ImGui::PushFont(fBold);
+    ImGui::TextUnformatted("fx");
+    ImGui::PopFont();
+    ImGui::SameLine();
+    std::string key = r ? r->key.str() + "#" + std::to_string(curColId()) + "#" + std::to_string(st.sheet.canUndo()) + st.sheet.raw(r->key, curColId()) : "";
+    if (key != st.formulaFor && !ImGui::IsItemActive()) {
+        st.formulaFor = key;
+        std::snprintf(st.formulaBuf, sizeof st.formulaBuf, "%s", r ? st.sheet.raw(r->key, curColId()).c_str() : "");
+    }
+    bool editable = r && st.sheet.editable(r->key, curColId());
+    ImGui::PushFont(fMono);
+    ImGui::SetNextItemWidth(-1);
+    ImGuiInputTextFlags fl = ImGuiInputTextFlags_EnterReturnsTrue | (editable ? 0 : ImGuiInputTextFlags_ReadOnly);
+    if (ImGui::InputText("##formula", st.formulaBuf, sizeof st.formulaBuf, fl) && editable) {
+        std::snprintf(st.editBuf, sizeof st.editBuf, "%s", st.formulaBuf);
+        st.editing = true;
+        commitEdit(0, 0);
+        st.formulaFor.clear();
+    }
+    ImGui::PopFont();
+}
+
+void leftPanel() {
+    Sheet& sh = st.sheet;
+    sectionTitle("FILTRES");
+    struct F { Filter f; const char* name; int n; };
+    int ne = 0;
+    {
+        std::set<uint64_t> ev;
+        for (auto& i : sh.issues) ev.insert(i.row.var);
+        ne = (int)ev.size();
+    }
+    F fs[] = {{Filter::All, "Toutes", (int)sh.doc.vars.size()}, {Filter::Arrays, "Tableaux", sh.countArrays()}, {Filter::DdtInstances, "Instances DDT", sh.countDdt()},
+              {Filter::DfbInstances, "Instances DFB", sh.countDfb()}, {Filter::Addressed, "Adressées", sh.countAddressed()}, {Filter::Errors, "À vérifier", ne}};
+    ImGui::PushFont(fMono);
+    for (auto& f : fs) {
+        char lbl[96];
+        std::snprintf(lbl, sizeof lbl, "%-14s %5d", f.name, f.n);
+        bool selected = sh.filter == f.f;
+        if (selected) ImGui::PushStyleColor(ImGuiCol_Text, v4(C_WHITE));
+        if (ImGui::Selectable(lbl, selected)) { sh.filter = f.f; sh.rebuildRows(); clampSel(); }
+        if (selected) ImGui::PopStyleColor();
+    }
+    ImGui::PopFont();
+    ImGui::Dummy(ImVec2(0, 4 * S));
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::InputTextWithHint("##quick", "Filtrer la liste…", st.quickBuf, sizeof st.quickBuf)) {
+        sh.quickFilter = st.quickBuf;
+        sh.rebuildRows();
+        clampSel();
+    }
+    ImGui::Dummy(ImVec2(0, 6 * S));
+    sectionTitle("TYPES DU FICHIER");
+    ImGui::BeginChild("##types", ImVec2(0, 0), ImGuiChildFlags_Borders);
+    ImGui::PushFont(fMono);
+    if (ImGui::TreeNodeEx("DDT", ImGuiTreeNodeFlags_DefaultOpen, "DDT (%d)", (int)sh.doc.ddts.size())) {
+        for (auto& [k, d] : sh.doc.ddts) {
+            ImGui::BulletText("%s", d.name.c_str());
+            if (ImGui::IsItemHovered()) {
+                std::string tip;
+                for (auto& f : d.fields) tip += f.name + " : " + f.type + "\n";
+                ImGui::SetTooltip("%s", tip.c_str());
+            }
+        }
+        ImGui::TreePop();
+    }
+    if (ImGui::TreeNodeEx("DFB", ImGuiTreeNodeFlags_DefaultOpen, "DFB (%d)", (int)sh.doc.dfbs.size())) {
+        for (auto& [k, d] : sh.doc.dfbs) {
+            ImGui::BulletText("%s", d.name.c_str());
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%d entrées · %d sorties · %d publiques", (int)d.inputs.size(), (int)d.outputs.size(), (int)d.publics.size());
+        }
+        ImGui::TreePop();
+    }
+    ImGui::PopFont();
+    ImGui::Dummy(ImVec2(0, 6 * S));
+    textDim("Clic droit sur un en-tête de colonne pour l'afficher ou la masquer.");
+    ImGui::EndChild();
+}
+
+void statusBar() {
+    Sheet& sh = st.sheet;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    auto cellBox = [&](const std::string& t, ImU32 bg, ImU32 fg) {
+        ImVec2 sz = ImGui::CalcTextSize(t.c_str());
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        ImRect r(p, p + ImVec2(sz.x + 16 * S, ImGui::GetFontSize() + 6 * S));
+        if (bg) dl->AddRectFilled(r.Min, r.Max, bg);
+        else sunken(r);
+        dl->AddText(p + ImVec2(8 * S, 3 * S), fg, t.c_str());
+        ImGui::Dummy(r.GetSize());
+        ImGui::SameLine(0, 4 * S);
+    };
+    ImGui::PushFont(fMono);
+    cellBox(std::to_string(sh.doc.vars.size()) + " variables · " + std::to_string(sh.doc.ddts.size()) + " DDT · " + std::to_string(sh.doc.dfbs.size()) + " DFB · " +
+                std::to_string(sh.rows.size()) + " lignes affichées", 0, C_TEXT);
+    int n = (selR1() - selR0() + 1) * (selC1() - selC0() + 1);
+    cellBox("Sélection : " + std::to_string(n) + " cellule" + (n > 1 ? "s" : ""), 0, C_TEXT);
+    int ne = sh.errorCount(), nw = sh.warningCount();
+    if (ne) cellBox("▲ " + std::to_string(ne) + " ERREUR" + (ne > 1 ? "S" : ""), C_RED, C_WHITE);
+    if (nw) cellBox(std::to_string(nw) + " avertissement" + (nw > 1 ? "s" : ""), C_AMBER, C_TEXT);
+    if (!ne && !nw) cellBox("Aucune erreur", 0, C_TEXT);
+    if (!st.msg.empty() && ImGui::GetTime() - st.msgTime < 8) cellBox(st.msg, st.msgError ? C_RED : C_TIP, st.msgError ? C_WHITE : C_TEXT);
+    std::string right = sh.modified ? "Modifié · non exporté" : "Enregistré";
+    float rw = ImGui::CalcTextSize(right.c_str()).x + 16 * S;
+    ImGui::SameLine(std::max(ImGui::GetCursorPosX(), ImGui::GetWindowContentRegionMax().x - rw));
+    cellBox(right, 0, C_TEXT);
+    ImGui::PopFont();
+}
+
+void grid() {
+    Sheet& sh = st.sheet;
+    ImGuiIO& io = ImGui::GetIO();
+    st.vis.clear();
+    for (auto& c : sh.columns) if (c.visible) st.vis.push_back(c.id);
+    if (st.vis.empty()) { sh.columns[0].visible = true; st.vis.push_back(sh.columns[0].id); }
+    clampSel();
+    st.hoverRow = -1;
+    st.fillHandleVisible = false;
+    st.rowH = std::floor(22 * S);
+
+    // début de l'étirement (poignée vue à l'image précédente)
+    static ImRect lastHandle;
+    static bool lastHandleVisible = false;
+    if (!st.filling && lastHandleVisible && lastHandle.Contains(io.MousePos) && ImGui::IsMouseClicked(0) && !st.editing) {
+        st.filling = true;
+        st.fillTarget = selR1();
+    }
+
+    int ncol = 1 + (int)sh.columns.size();
+    ImGuiTableFlags flags = ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV |
+                            ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_BordersOuter | ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoPadInnerX | ImGuiTableFlags_NoPadOuterX;
+    std::string tid = "##grid" + std::to_string(sh.columns.size());
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(0, 0));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, v4(C_FIELD));
+    if (ImGui::BeginTable(tid.c_str(), ncol, flags, ImGui::GetContentRegionAvail())) {
+        ImGui::TableSetupScrollFreeze(1, 1);
+        ImGui::TableSetupColumn("##n", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_NoResize | ImGuiTableColumnFlags_NoHide, 52 * S);
+        for (auto& c : sh.columns) {
+            std::string lbl = columnLetters(c.id) + " · " + c.title + "##" + std::to_string(c.id);
+            ImGui::TableSetupColumn(lbl.c_str(), ImGuiTableColumnFlags_WidthFixed, c.width * S);
+        }
+        for (size_t i = 0; i < sh.columns.size(); ++i) ImGui::TableSetColumnEnabled((int)i + 1, sh.columns[i].visible);
+        // en-tête
+        ImGui::TableNextRow(ImGuiTableRowFlags_Headers, st.rowH + 2 * S);
+        ImGui::TableSetColumnIndex(0);
+        ImGui::TableHeader("");
+        for (size_t i = 0; i < sh.columns.size(); ++i) {
+            if (!sh.columns[i].visible || !ImGui::TableSetColumnIndex((int)i + 1)) continue;
+            ImGui::PushFont(fBold);
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6 * S, 4 * S));
+            ImGui::TableHeader(ImGui::TableGetColumnName((int)i + 1));
+            ImGui::PopStyleVar();
+            ImGui::PopFont();
+            ImRect hr(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+            bevel(hr, true);
+            if (ImGui::IsItemClicked(1)) { st.headerCol = sh.columns[i].id; ImGui::OpenPopup("##header"); }
+            if (ImGui::IsItemClicked(0) && !sh.rows.empty()) {   // sélectionne la colonne
+                int vi = (int)(std::find(st.vis.begin(), st.vis.end(), sh.columns[i].id) - st.vis.begin());
+                st.anchor = {0, vi};
+                st.cur = {(int)sh.rows.size() - 1, vi};
+            }
+        }
+        headerMenu();
+        // lignes
+        ImGuiListClipper clip;
+        clip.Begin((int)sh.rows.size(), st.rowH);
+        if (st.scrollToRow >= 0 && st.scrollToRow < (int)sh.rows.size()) clip.IncludeItemByIndex(st.scrollToRow);
+        while (clip.Step()) {
+            for (int r = clip.DisplayStart; r < clip.DisplayEnd; ++r) {
+                const Row row = sh.rows[r];
+                ImGui::TableNextRow(0, st.rowH);
+                ImGui::PushID(r);
+                ImGui::TableSetColumnIndex(0);
+                {
+                    ImVec2 p = ImGui::GetCursorScreenPos();
+                    ImRect rc(p, p + ImVec2(ImGui::GetContentRegionAvail().x, st.rowH));
+                    ImGui::GetWindowDrawList()->AddRectFilled(rc.Min, rc.Max, (r >= selR0() && r <= selR1()) ? rgb(0xa9b6c4) : C_PANEL);
+                    std::string num = std::to_string(r + 1);
+                    float tw = fMono->CalcTextSizeA(fMono->FontSize, FLT_MAX, 0, num.c_str()).x;
+                    ImGui::GetWindowDrawList()->AddText(fMono, fMono->FontSize, ImVec2(rc.Max.x - tw - 6 * S, rc.Min.y + (st.rowH - fMono->FontSize) * 0.5f), C_DIM, num.c_str());
+                    ImGui::InvisibleButton("##rn", rc.GetSize());
+                    if (ImGui::IsItemClicked(0)) { st.anchor = {io.KeyShift ? st.anchor.row : r, 0}; st.cur = {r, (int)st.vis.size() - 1}; st.dragSel = false; }
+                    if (ImGui::IsItemHovered()) st.hoverRow = r;
+                    if (r == st.scrollToRow) { ImGui::SetScrollHereY(0.35f); st.scrollToRow = -1; }
+                }
+                for (int vi = 0; vi < (int)st.vis.size(); ++vi) {
+                    int ci = sh.columnIndex(st.vis[vi]);
+                    if (!ImGui::TableSetColumnIndex(ci + 1)) continue;
+                    drawCell(r, vi, st.vis[vi], row);
+                    if (r >= (int)sh.rows.size()) break;   // une action a modifié les lignes
+                }
+                ImGui::PopID();
+                if (r >= (int)sh.rows.size()) break;
+            }
+        }
+        // menu contextuel des cellules
+        if (ImGui::BeginPopup("##ctx")) { contextMenuItems(); ImGui::EndPopup(); }
+        // défilement automatique pendant un glissement
+        if ((st.dragSel || st.filling) && ImGui::IsMouseDown(0)) {
+            float top = ImGui::GetWindowPos().y + st.rowH * 2, bottom = ImGui::GetWindowPos().y + ImGui::GetWindowHeight() - st.rowH;
+            if (io.MousePos.y > bottom) ImGui::SetScrollY(ImGui::GetScrollY() + st.rowH);
+            if (io.MousePos.y < top) ImGui::SetScrollY(std::max(0.0f, ImGui::GetScrollY() - st.rowH));
+        }
+        st.gridBottomY = ImGui::GetWindowPos().y + ImGui::GetWindowHeight();
+        ImGui::EndTable();
+    }
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar();
+
+    // sélection à la souris
+    if (st.dragSel) {
+        if (!ImGui::IsMouseDown(0)) st.dragSel = false;
+        else if (st.hoverRow >= 0 && st.hoverCol >= 0) { st.cur = {st.hoverRow, st.hoverCol}; }
+    }
+
+    // poignée d'étirement
+    ImDrawList* fg = ImGui::GetForegroundDrawList();
+    if (st.fillHandleVisible && !st.editing) {
+        fg->AddRectFilled(st.fillHandle.Min, st.fillHandle.Max, C_TEXT);
+        fg->AddRect(st.fillHandle.Min - ImVec2(1, 1), st.fillHandle.Max + ImVec2(1, 1), C_WHITE);
+        if (st.fillHandle.Contains(io.MousePos)) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+            if (!st.filling) ImGui::SetTooltip("Étirer : glisser vers le bas (Ctrl : copier sans incrémenter)");
+        }
+    }
+    lastHandle = st.fillHandle;
+    lastHandleVisible = st.fillHandleVisible;
+    if (st.filling) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+        int count = std::max(0, (int)std::floor((io.MousePos.y - st.selBottomY) / st.rowH + 0.5f));
+        st.fillTarget = selR1() + count;
+        st.fillCopy = io.KeyCtrl;
+        if (count > 0) {
+            ImRect ghost(ImVec2(st.selLeftX, st.selBottomY), ImVec2(st.selRightX, st.selBottomY + count * st.rowH));
+            for (float x = ghost.Min.x; x < ghost.Max.x; x += 8 * S) {
+                fg->AddLine(ImVec2(x, ghost.Max.y), ImVec2(std::min(x + 4 * S, ghost.Max.x), ghost.Max.y), C_ACCENT, 2 * S);
+            }
+            for (float y = ghost.Min.y; y < ghost.Max.y; y += 8 * S) {
+                fg->AddLine(ImVec2(ghost.Min.x, y), ImVec2(ghost.Min.x, std::min(y + 4 * S, ghost.Max.y)), C_ACCENT, 2 * S);
+                fg->AddLine(ImVec2(ghost.Max.x, y), ImVec2(ghost.Max.x, std::min(y + 4 * S, ghost.Max.y)), C_ACCENT, 2 * S);
+            }
+            auto plan = sh.planFill(selR0(), selR1(), selColIds(), st.fillTarget, st.fillCopy);
+            std::string tip = "Étirer ↓ " + plan.summary + (st.fillCopy ? "  (copie)" : "");
+            ImVec2 tsz = fMono->CalcTextSizeA(fMono->FontSize, FLT_MAX, 0, tip.c_str());
+            ImVec2 tp(st.selLeftX + 4 * S, ghost.Max.y + 6 * S);
+            fg->AddRectFilled(tp, tp + tsz + ImVec2(12 * S, 8 * S), C_TIP);
+            fg->AddRect(tp, tp + tsz + ImVec2(12 * S, 8 * S), C_DARK);
+            fg->AddText(fMono, fMono->FontSize, tp + ImVec2(6 * S, 4 * S), C_TEXT, tip.c_str());
+        }
+        if (!ImGui::IsMouseDown(0)) {
+            st.filling = false;
+            if (count > 0) {
+                auto ids = selColIds();
+                int r0 = selR0(), r1 = selR1();
+                auto plan = sh.planFill(r0, r1, ids, st.fillTarget, st.fillCopy);
+                sh.applyFill(r0, r1, ids, st.fillTarget, st.fillCopy);
+                afterChange();
+                toast(plan.summary);
+                st.cur.row = std::min((int)sh.rows.size() - 1, r1 + count);
+            }
+        }
+    }
+}
+
+void editorScreen() {
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(vp->WorkPos);
+    ImGui::SetNextWindowSize(vp->WorkSize);
+    ImGui::Begin("##editor", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
+    editorToolbar();
+    formulaBar();
+    float statusH = ImGui::GetFontSize() + 14 * S;
+    float bodyH = ImGui::GetContentRegionAvail().y - statusH;
+    ImGui::BeginChild("##left", ImVec2(230 * S, bodyH), ImGuiChildFlags_Borders);
+    leftPanel();
+    ImGui::EndChild();
+    ImGui::SameLine();
+    ImGui::BeginChild("##gridhost", ImVec2(0, bodyH), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    grid();
+    ImGui::EndChild();
+    statusBar();
+    if (!ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) && ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows)) gridKeyboard();
+    ImGui::End();
+}
+
+// ------------------------------------------------------------------ dialogues
+
+bool beginModal(const char* name, bool& flag, float width) {
+    if (flag) { ImGui::OpenPopup(name); flag = false; }
+    ImGui::SetNextWindowSize(ImVec2(width * S, 0), ImGuiCond_Appearing);
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    return ImGui::BeginPopupModal(name, nullptr, ImGuiWindowFlags_NoSavedSettings);
+}
+
+void labelCol(const char* l) {
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(l);
+    ImGui::SameLine(190 * S);
+}
+
+void dialogs() {
+    Sheet& sh = st.sheet;
+    // ----- dupliquer × N
+    if (beginModal("Dupliquer × N", st.openDup, 640)) {
+        const Variable* v = sh.doc.find(st.dupVar);
+        if (!v) { ImGui::CloseCurrentPopup(); ImGui::EndPopup(); }
+        else {
+            ImGui::Text("Modèle : ");
+            ImGui::SameLine();
+            ImGui::PushFont(fBold); ImGui::TextUnformatted(v->name.c_str()); ImGui::PopFont();
+            ImGui::SameLine();
+            textDim("(%s%s%s)", v->type.c_str(), v->address.empty() ? "" : ", ", v->address.c_str());
+            labelCol("Nombre de copies"); ImGui::SetNextItemWidth(100 * S); ImGui::InputInt("##cnt", &st.dupCount); st.dupCount = std::clamp(st.dupCount, 1, 10000);
+            labelCol("Nom (motif)"); ImGui::SetNextItemWidth(-1); ImGui::InputText("##pat", st.dupPattern, sizeof st.dupPattern);
+            labelCol("{n} : début / pas"); ImGui::SetNextItemWidth(100 * S); ImGui::InputInt("##st", &st.dupStart); ImGui::SameLine(); ImGui::SetNextItemWidth(100 * S); ImGui::InputInt("##sp", &st.dupStep);
+            labelCol("Adresse"); ImGui::SetNextItemWidth(260 * S);
+            const char* am[] = {"+1 sur le dernier champ", "Identique", "Vide"};
+            ImGui::Combo("##am", &st.dupAddr, am, 3);
+            labelCol("Commentaire (motif)"); ImGui::SetNextItemWidth(-1); ImGui::InputText("##cm", st.dupComment, sizeof st.dupComment);
+            ImGui::Checkbox("Copier les attributs (TimeStampSource…)", &st.dupAttrs);
+            textDim("Motifs : {n} = numéro, {n:00} = numéro sur 2 chiffres.");
+            DuplicateOptions o;
+            o.count = st.dupCount; o.namePattern = st.dupPattern; o.start = st.dupStart; o.step = st.dupStep; o.addressMode = st.dupAddr;
+            o.commentPattern = st.dupComment; o.copyAttributes = st.dupAttrs;
+            std::vector<std::string> ad, cm;
+            int conflicts = 0;
+            auto names = sh.duplicatePreview(st.dupVar, o, &ad, &cm, &conflicts);
+            sectionTitle("Aperçu");
+            if (ImGui::BeginTable("##dp", 3, ImGuiTableFlags_BordersInner | ImGuiTableFlags_BordersOuter | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0, 150 * S))) {
+                ImGui::TableSetupColumn("Nom"); ImGui::TableSetupColumn("Adresse"); ImGui::TableSetupColumn("Commentaire");
+                ImGui::TableHeadersRow();
+                ImGui::PushFont(fMono);
+                for (size_t i = 0; i < names.size() && i < 200; ++i) {
+                    ImGui::TableNextRow();
+                    bool clash = sh.doc.indexOfName(names[i]) >= 0;
+                    ImGui::TableSetColumnIndex(0);
+                    if (clash) ImGui::TextColored(v4(C_RED), "%s (existe)", names[i].c_str()); else ImGui::TextUnformatted(names[i].c_str());
+                    ImGui::TableSetColumnIndex(1); ImGui::TextUnformatted(ad[i].c_str());
+                    ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted(cm[i].c_str());
+                }
+                ImGui::PopFont();
+                ImGui::EndTable();
+            }
+            if (conflicts) {
+                ImVec2 p = ImGui::GetCursorScreenPos();
+                std::string w = "  " + std::to_string(conflicts) + " nom(s) existent déjà : ils seront ignorés.";
+                ImVec2 sz = ImGui::CalcTextSize(w.c_str());
+                ImGui::GetWindowDrawList()->AddRectFilled(p, p + ImVec2(ImGui::GetContentRegionAvail().x, sz.y + 8 * S), C_AMBER);
+                ImGui::SetCursorScreenPos(p + ImVec2(0, 4 * S));
+                ImGui::TextUnformatted(w.c_str());
+                ImGui::Dummy(ImVec2(0, 4 * S));
+            }
+            if (btn("OK", true, ImVec2(110 * S, 0))) {
+                sh.checkpoint("Dupliquer × " + std::to_string(st.dupCount));
+                auto made = sh.duplicate(st.dupVar, o);
+                afterChange();
+                toast(std::to_string(made.size()) + " variable(s) créée(s).");
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (btn("Annuler", false, ImVec2(110 * S, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+    }
+    // ----- taille du tableau
+    if (beginModal("Taille du tableau", st.openSize, 560)) {
+        const Variable* v = sh.doc.find(st.sizeVar);
+        TypeInfo t = v ? parseType(v->type) : TypeInfo();
+        if (!v || t.kind != TypeInfo::Array) { ImGui::CloseCurrentPopup(); }
+        else {
+            ImGui::PushFont(fMono); ImGui::Text("%s : %s", v->name.c_str(), v->type.c_str()); ImGui::PopFont();
+            labelCol("Bornes"); ImGui::SetNextItemWidth(110 * S); ImGui::InputInt("##lo", &st.sizeLo); ImGui::SameLine(); ImGui::TextUnformatted(".."); ImGui::SameLine();
+            ImGui::SetNextItemWidth(110 * S); ImGui::InputInt("##hi", &st.sizeHi);
+            labelCol("Nouveaux éléments"); ImGui::SetNextItemWidth(-1);
+            const char* modes[] = {"Copier le dernier élément", "Vides", "Étirer (incrémenter)"};
+            ImGui::Combo("##mode", &st.sizeMode, modes, 3);
+            long lost = 0;
+            for (auto& e : v->elemInits) {
+                if (e.first.empty() || e.first[0] != '[') continue;
+                long idx = std::strtol(e.first.c_str() + 1, nullptr, 10);
+                if (idx < st.sizeLo || idx > st.sizeHi) ++lost;
+            }
+            long diff = (long)(st.sizeHi - st.sizeLo) - (long)(t.dims[0].second - t.dims[0].first);
+            ImGui::PushFont(fMono);
+            ImGui::Text("→ %s (%s%ld élément%s)", formatArrayType({{st.sizeLo, st.sizeHi}}, t.elemType).c_str(), diff >= 0 ? "+" : "", diff, std::labs(diff) > 1 ? "s" : "");
+            ImGui::PopFont();
+            if (lost) {
+                ImVec2 p = ImGui::GetCursorScreenPos();
+                std::string w = "  " + std::to_string(lost) + " valeur(s) initiale(s) seront supprimées.";
+                ImGui::GetWindowDrawList()->AddRectFilled(p, p + ImVec2(ImGui::GetContentRegionAvail().x, ImGui::GetFontSize() + 8 * S), C_RED);
+                ImGui::SetCursorScreenPos(p + ImVec2(0, 4 * S));
+                ImGui::TextColored(v4(C_WHITE), "%s", w.c_str());
+                ImGui::Dummy(ImVec2(0, 4 * S));
+            }
+            bool ok = st.sizeHi >= st.sizeLo;
+            if (btn("OK", true, ImVec2(110 * S, 0), ok)) {
+                sh.checkpoint("Taille du tableau");
+                std::string e = sh.resizeArray(st.sizeVar, st.sizeLo, st.sizeHi, st.sizeMode);
+                if (!e.empty()) toast(e, true);
+                afterChange();
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (btn("Annuler", false, ImVec2(110 * S, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+    // ----- convertir en tableau
+    if (beginModal("Convertir en tableau", st.openConvert, 480)) {
+        const Variable* v = sh.doc.find(st.sizeVar);
+        if (v) {
+            ImGui::PushFont(fMono); ImGui::Text("%s : %s", v->name.c_str(), v->type.c_str()); ImGui::PopFont();
+            labelCol("Bornes"); ImGui::SetNextItemWidth(110 * S); ImGui::InputInt("##clo", &st.sizeLo); ImGui::SameLine(); ImGui::TextUnformatted(".."); ImGui::SameLine();
+            ImGui::SetNextItemWidth(110 * S); ImGui::InputInt("##chi", &st.sizeHi);
+            ImGui::PushFont(fMono); ImGui::Text("→ %s", formatArrayType({{st.sizeLo, st.sizeHi}}, v->type).c_str()); ImGui::PopFont();
+            if (btn("OK", true, ImVec2(110 * S, 0), st.sizeHi >= st.sizeLo)) {
+                sh.checkpoint("Convertir en tableau");
+                std::string e = sh.convertToArray(st.sizeVar, st.sizeLo, st.sizeHi);
+                if (!e.empty()) toast(e, true);
+                afterChange();
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+        }
+        if (btn("Annuler", false, ImVec2(110 * S, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    // ----- collage avec correspondance des colonnes
+    if (beginModal("Coller depuis Excel / Bloc-notes", st.openPasteMap, 760)) {
+        size_t nc = st.pasteMap.size();
+        ImGui::Text("%d ligne(s) × %d colonne(s) détectées.", (int)st.pasteCells.size(), (int)nc);
+        const char* kinds[] = {"Nom", "Type", "Adresse", "Valeur init.", "Commentaire", "(ignorer)"};
+        if (nc && ImGui::BeginTable("##pm", (int)nc, ImGuiTableFlags_BordersInner | ImGuiTableFlags_BordersOuter | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY, ImVec2(0, 220 * S))) {
+            for (size_t c = 0; c < nc; ++c) ImGui::TableSetupColumn(("##" + std::to_string(c)).c_str(), ImGuiTableColumnFlags_WidthFixed, 150 * S);
+            ImGui::TableNextRow();
+            for (size_t c = 0; c < nc; ++c) {
+                ImGui::TableSetColumnIndex((int)c);
+                ImGui::PushID((int)c);
+                ImGui::SetNextItemWidth(-1);
+                ImGui::Combo("##k", &st.pasteMap[c], kinds, 6);
+                ImGui::PopID();
+            }
+            ImGui::PushFont(fMono);
+            for (size_t r = 0; r < st.pasteCells.size() && r < 50; ++r) {
+                ImGui::TableNextRow();
+                for (size_t c = 0; c < nc; ++c) {
+                    ImGui::TableSetColumnIndex((int)c);
+                    bool hdr = st.pasteHeader && r == 0;
+                    if (c < st.pasteCells[r].size()) { if (hdr) ImGui::TextDisabled("%s", st.pasteCells[r][c].c_str()); else ImGui::TextUnformatted(st.pasteCells[r][c].c_str()); }
+                }
+            }
+            ImGui::PopFont();
+            ImGui::EndTable();
+        }
+        ImGui::Checkbox("Première ligne = en-têtes", &st.pasteHeader);
+        bool hasName = std::find(st.pasteMap.begin(), st.pasteMap.end(), 0) != st.pasteMap.end();
+        if (!hasName) ImGui::TextColored(v4(C_RED), "Indiquez quelle colonne contient le nom.");
+        if (btn("Insérer comme nouvelles variables", true, ImVec2(0, 0), hasName)) {
+            std::vector<ColKind> map;
+            ColKind ks[] = {ColKind::Name, ColKind::Type, ColKind::Address, ColKind::Init, ColKind::Comment, ColKind::Work};
+            for (int m : st.pasteMap) map.push_back(ks[m]);
+            toast(sh.pasteAsNewVariables(st.cur.row, map, st.pasteCells, st.pasteHeader));
+            afterChange();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (btn("Annuler", false, ImVec2(110 * S, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    // ----- renommer une colonne
+    if (beginModal("Renommer la colonne", st.openRename, 420)) {
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+        bool enter = ImGui::InputText("##rn", st.renameBuf, sizeof st.renameBuf, ImGuiInputTextFlags_EnterReturnsTrue);
+        if (btn("OK", true, ImVec2(110 * S, 0)) || enter) {
+            for (auto& c : sh.columns) if (c.id == st.renameCol) c.title = st.renameBuf;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (btn("Annuler", false, ImVec2(110 * S, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    // ----- attribut
+    if (beginModal("Ajouter un attribut", st.openAttr, 460)) {
+        labelCol("Nom"); ImGui::SetNextItemWidth(-1); ImGui::InputText("##an", st.attrName, sizeof st.attrName);
+        labelCol("Valeur"); ImGui::SetNextItemWidth(-1); ImGui::InputText("##av", st.attrValue, sizeof st.attrValue);
+        if (btn("OK", true, ImVec2(110 * S, 0), st.attrName[0] != 0)) {
+            sh.checkpoint("Attribut");
+            for (auto id : selectedVarIds()) if (auto* v = sh.doc.find(id)) v->setAttr(st.attrName, st.attrValue);
+            bool has = false;
+            for (auto& c : sh.columns) if (c.kind == ColKind::Attr && c.attrName == st.attrName) has = true;
+            if (!has) {
+                int id = 0;
+                for (auto& c : sh.columns) id = std::max(id, c.id + 1);
+                sh.columns.push_back({id, ColKind::Attr, st.attrName, st.attrName, 120, true});
+            }
+            afterChange();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (btn("Annuler", false, ImVec2(110 * S, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    // ----- chemin (sans boîte de dialogue du système)
+    if (beginModal(st.pathForSave ? "Exporter vers…" : "Ouvrir un fichier XSY", st.openPathPrompt, 640)) {
+        ImGui::TextUnformatted("Chemin du fichier :");
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+        bool enter = ImGui::InputText("##path", st.pathBuf, sizeof st.pathBuf, ImGuiInputTextFlags_EnterReturnsTrue);
+        if (btn("OK", true, ImVec2(110 * S, 0)) || enter) {
+            if (st.pathForSave) exportTo(st.pathBuf); else doOpenPath(st.pathBuf);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (btn("Annuler", false, ImVec2(110 * S, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    // ----- modifications non exportées
+    if (beginModal("Modifications non exportées", st.openUnsaved, 520)) {
+        ImGui::TextWrapped("Le fichier a été modifié depuis le dernier export. Exporter avant de continuer ?");
+        Pending p = st.pending;
+        auto proceed = [&]() {
+            st.sheet.modified = false;
+            ImGui::CloseCurrentPopup();
+            guardThen(p, st.pendingPath);
+        };
+        if (btn("Exporter…", true, ImVec2(120 * S, 0))) {
+            std::string path = plat::hasNativeDialogs() ? plat::saveFileDialog(st.sheet.filePath.empty() ? "variables.XSY" : st.sheet.filePath) : st.sheet.filePath;
+            if (!path.empty() && exportTo(path)) proceed();
+        }
+        ImGui::SameLine();
+        if (btn("Ne pas exporter", false, ImVec2(150 * S, 0))) proceed();
+        ImGui::SameLine();
+        if (btn("Annuler", false, ImVec2(110 * S, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) { st.pending = Pending::None; ImGui::CloseCurrentPopup(); }
+        ImGui::EndPopup();
+    }
+    // ----- à propos
+    if (beginModal("À propos de XSY Studio", st.openAbout, 520)) {
+        ImGui::PushFont(fBig); ImGui::TextUnformatted("XSY STUDIO"); ImGui::PopFont();
+        ImGui::TextUnformatted("Version 1.0 — éditeur de variables Control Expert (.XSY)");
+        textDim("Interface Dear ImGui (MIT). Polices IBM Plex (SIL OFL 1.1). Aucun accès réseau : vos fichiers restent sur votre poste.");
+        if (btn("Fermer", true, ImVec2(110 * S, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+}
+
+// ------------------------------------------------------------------ rechercher / remplacer
+
+void findWindow() {
+    if (!st.showFind) return;
+    ImGui::SetNextWindowSize(ImVec2(620 * S, 420 * S), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter() + ImVec2(200 * S, -80 * S), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
+    const char* title = st.findReplaceMode ? "Rechercher et remplacer (Ctrl+H)###find" : "Rechercher (Ctrl+F)###find";
+    if (!ImGui::Begin(title, &st.showFind, ImGuiWindowFlags_NoCollapse)) { ImGui::End(); return; }
+    Sheet& sh = st.sheet;
+    labelCol("Rechercher");
+    ImGui::SetNextItemWidth(-1);
+    if (st.findFocus) { ImGui::SetKeyboardFocusHere(); st.findFocus = false; }
+    bool enter = ImGui::InputText("##fw", st.findBuf, sizeof st.findBuf, ImGuiInputTextFlags_EnterReturnsTrue);
+    if (st.findReplaceMode) { labelCol("Remplacer par"); ImGui::SetNextItemWidth(-1); ImGui::InputText("##rw", st.replBuf, sizeof st.replBuf); }
+    labelCol("Dans");
+    ImGui::SetNextItemWidth(260 * S);
+    std::vector<std::string> names = {"Toutes les colonnes"};
+    std::vector<int> ids = {-1};
+    for (auto& c : sh.columns) { names.push_back(columnLetters(c.id) + " · " + c.title); ids.push_back(c.id); }
+    int ci = (int)(std::find(ids.begin(), ids.end(), st.findOpt.colId) - ids.begin());
+    if (ci >= (int)ids.size()) ci = 0;
+    if (ImGui::BeginCombo("##in", names[ci].c_str())) {
+        for (size_t i = 0; i < names.size(); ++i) if (ImGui::Selectable(names[i].c_str(), (int)i == ci)) st.findOpt.colId = ids[i];
+        ImGui::EndCombo();
+    }
+    ImGui::Checkbox("Respecter la casse", &st.findOpt.matchCase); ImGui::SameLine();
+    ImGui::Checkbox("Mot entier", &st.findOpt.wholeWord); ImGui::SameLine();
+    ImGui::Checkbox("Expression régulière", &st.findOpt.regex);
+    ImGui::Checkbox("Chercher aussi dans les éléments repliés", &st.findOpt.includeCollapsed);
+    if (enter || btn("Rechercher", true)) { runFind(); gotoFind(0); }
+    ImGui::SameLine();
+    if (btn("◀ Précédent", false, ImVec2(0, 0), !st.findResults.empty())) gotoFind(st.findIndex - 1);
+    ImGui::SameLine();
+    if (btn("Suivant ▶", false, ImVec2(0, 0), !st.findResults.empty())) gotoFind(st.findIndex + 1);
+    if (st.findReplaceMode) {
+        ImGui::SameLine(0, 16 * S);
+        if (btn("Remplacer", false, ImVec2(0, 0), st.findIndex >= 0)) {
+            if (sh.replaceOne(st.findResults[st.findIndex], st.findBuf, st.replBuf, st.findOpt)) { afterChange(); runFind(); gotoFind(st.findIndex); }
+        }
+        ImGui::SameLine();
+        if (btn("Remplacer tout", true)) {
+            int n = sh.replaceAll(st.findBuf, st.replBuf, st.findOpt);
+            afterChange();
+            toast(std::to_string(n) + " remplacement(s) — Ctrl+Z pour annuler.");
+            runFind();
+        }
+    }
+    ImGui::Text("%d résultat(s)%s", (int)st.findResults.size(), st.findIndex >= 0 ? (" · " + std::to_string(st.findIndex + 1) + "/" + std::to_string(st.findResults.size())).c_str() : "");
+    if (ImGui::BeginTable("##fr", 3, ImGuiTableFlags_BordersOuter | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImGui::GetContentRegionAvail())) {
+        ImGui::TableSetupColumn("Variable / élément", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+        ImGui::TableSetupColumn("Colonne", ImGuiTableColumnFlags_WidthStretch, 0.7f);
+        ImGui::TableSetupColumn("Valeur", ImGuiTableColumnFlags_WidthStretch, 1.6f);
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableHeadersRow();
+        ImGuiListClipper clip;
+        clip.Begin((int)st.findResults.size());
+        while (clip.Step())
+            for (int i = clip.DisplayStart; i < clip.DisplayEnd; ++i) {
+                auto& m = st.findResults[i];
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::PushID(i);
+                if (ImGui::Selectable(sh.pathText(m.row).c_str(), i == st.findIndex, ImGuiSelectableFlags_SpanAllColumns)) gotoFind(i);
+                ImGui::PopID();
+                ImGui::TableSetColumnIndex(1);
+                const Column* c = sh.column(m.col);
+                ImGui::TextUnformatted(c ? (columnLetters(c->id) + " · " + c->title).c_str() : "");
+                ImGui::TableSetColumnIndex(2);
+                ImGui::PushFont(fMono); ImGui::TextUnformatted(m.text.c_str()); ImGui::PopFont();
+            }
+        ImGui::EndTable();
+    }
+    ImGui::End();
+}
+
+// ------------------------------------------------------------------ aide
+
+void helpText(const char* t) { ImGui::TextWrapped("%s", t); ImGui::Dummy(ImVec2(0, 4 * S)); }
+
+void shortcutTable(const std::vector<std::pair<const char*, const char*>>& rows) {
+    if (ImGui::BeginTable("##sc", 2, ImGuiTableFlags_BordersInner | ImGuiTableFlags_BordersOuter | ImGuiTableFlags_RowBg)) {
+        ImGui::TableSetupColumn("Touches", ImGuiTableColumnFlags_WidthFixed, 200 * S);
+        ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthStretch);
+        for (auto& r : rows) {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0); ImGui::PushFont(fMono); ImGui::TextUnformatted(r.first); ImGui::PopFont();
+            ImGui::TableSetColumnIndex(1); ImGui::TextWrapped("%s", r.second);
+        }
+        ImGui::EndTable();
+    }
+}
+
+void helpWindow() {
+    if (!st.showHelp) return;
+    ImGui::SetNextWindowSize(ImVec2(920 * S, 600 * S), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
+    if (!ImGui::Begin("Aide — XSY Studio###help", &st.showHelp, ImGuiWindowFlags_NoCollapse)) { ImGui::End(); return; }
+    const char* sections[] = {"Démarrage rapide", "Raccourcis clavier", "Formules", "Étirer et dupliquer", "Tableaux, DDT et DFB", "Presse-papier et Excel", "Rechercher / remplacer", "Exporter le XSY"};
+    ImGui::BeginChild("##hnav", ImVec2(210 * S, 0), ImGuiChildFlags_Borders);
+    ImGui::SetNextItemWidth(-1);
+    ImGui::InputTextWithHint("##hs", "Rechercher une formule…", st.helpSearch, sizeof st.helpSearch);
+    if (st.helpSearch[0]) st.helpSection = 2;
+    for (int i = 0; i < 8; ++i) {
+        bool sel = st.helpSection == i;
+        if (sel) ImGui::PushStyleColor(ImGuiCol_Text, v4(C_WHITE));
+        if (ImGui::Selectable(sections[i], sel)) st.helpSection = i;
+        if (sel) ImGui::PopStyleColor();
+    }
+    ImGui::EndChild();
+    ImGui::SameLine();
+    ImGui::BeginChild("##hbody", ImVec2(0, 0), ImGuiChildFlags_Borders);
+    ImGui::PushFont(fBig);
+    ImGui::TextUnformatted(sections[st.helpSection]);
+    ImGui::PopFont();
+    ImGui::Separator();
+    switch (st.helpSection) {
+        case 0:
+            helpText("1. Menu Fichier › Importer un fichier XSY… (ou glissez le fichier dans la fenêtre). Le fichier vient de Control Expert : Outils › Éditeur de données › clic droit › Exporter, format .XSY.");
+            helpText("2. Toutes les variables s'affichent dans la grille. Cliquez sur le triangle à gauche d'un nom (ou Ctrl+→) pour déplier un tableau, une instance de DDT ou de DFB : chaque élément et chaque champ a sa ligne, à l'infini.");
+            helpText("3. Éditez comme dans Excel : tapez directement dans une cellule, Entrée pour valider, Échap pour annuler, F2 ou double-clic pour modifier. Une cellule qui commence par = est une formule.");
+            helpText("4. Étirez : la petite poignée noire en bas à droite de la sélection se glisse vers le bas. Elle crée de nouvelles variables numérotées, remplit des cellules ou agrandit un tableau.");
+            helpText("5. Fichier › Exporter le XSY… (Ctrl+S) écrit le fichier, ou Copier le XSY complet pour le presse-papier. Importez-le ensuite dans Control Expert.");
+            helpText("Couleurs : gris = normal ; cellule gris foncé = non modifiable (défini par le type) ; rouge = erreur (refusée par Control Expert) ; ambre = à vérifier. Survolez une cellule colorée pour lire le message.");
+            break;
+        case 1:
+            shortcutTable({{"Ctrl+O / Ctrl+N", "Importer / nouveau fichier"}, {"Ctrl+S", "Exporter le XSY"}, {"Ctrl+Maj+C", "Copier le XSY complet"},
+                           {"Ctrl+Z / Ctrl+Y", "Annuler / rétablir (illimité)"}, {"Flèches, Tab, Page↑/↓", "Se déplacer (Maj : étendre la sélection)"},
+                           {"Ctrl+→ / Ctrl+←", "Déplier / replier la ligne"}, {"Entrée, F2, double-clic", "Modifier la cellule"}, {"Taper du texte", "Remplace le contenu de la cellule"},
+                           {"Échap", "Annuler la saisie"}, {"Suppr", "Effacer les cellules sélectionnées"}, {"Ctrl+C / Ctrl+X / Ctrl+V", "Copier / couper / coller (compatible Excel, Bloc-notes)"},
+                           {"Ctrl+Maj+V", "Coller les valeurs seules"}, {"Ctrl+Alt+V", "Coller comme nouvelles variables (choix des colonnes)"},
+                           {"Ctrl+D / Ctrl+Maj+D", "Dupliquer / dupliquer × N"}, {"Ctrl+B", "Remplir vers le bas"}, {"Ctrl++ / Ctrl+-", "Insérer / supprimer une ligne"},
+                           {"Ctrl+A", "Tout sélectionner"}, {"Ctrl+F / Ctrl+H", "Rechercher / remplacer"}, {"F1", "Cette aide"},
+                           {"Clic droit (cellule)", "Menu : insérer, dupliquer, taille du tableau, attributs…"}, {"Clic droit (en-tête)", "Afficher / masquer les colonnes"}});
+            break;
+        case 2: {
+            helpText("Une cellule qui commence par = contient une formule. Séparateur ; (ou , si aucun ;). Références : A14, $A$14 (fixe), plages A2:A10. Quand la ligne visée est repliée, la référence s'affiche par son chemin : {GW_REQ[1].ESCLAVE}D. Les références suivent la cellule visée même si l'on replie, déplie ou insère des lignes. Noms français ou anglais acceptés.");
+            std::string q = toUpper(st.helpSearch);
+            if (ImGui::BeginTable("##fd", 4, ImGuiTableFlags_BordersInner | ImGuiTableFlags_BordersOuter | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0, ImGui::GetContentRegionAvail().y - 40 * S))) {
+                ImGui::TableSetupColumn("Fonction", ImGuiTableColumnFlags_WidthFixed, 230 * S);
+                ImGui::TableSetupColumn("Rôle", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+                ImGui::TableSetupColumn("Exemple → résultat", ImGuiTableColumnFlags_WidthStretch, 1.3f);
+                ImGui::TableSetupColumn("##c", ImGuiTableColumnFlags_WidthFixed, 70 * S);
+                ImGui::TableSetupScrollFreeze(0, 1);
+                ImGui::TableHeadersRow();
+                int i = 0;
+                for (auto& d : functionDocs()) {
+                    std::string all = toUpper(std::string(d.name) + " " + d.alias + " " + d.description + " " + d.category);
+                    if (!q.empty() && all.find(q) == std::string::npos) continue;
+                    ImGui::TableNextRow();
+                    ImGui::TableSetColumnIndex(0); ImGui::PushFont(fMono); ImGui::TextWrapped("%s", d.name); ImGui::PopFont();
+                    if (d.alias[0]) { ImGui::PushStyleColor(ImGuiCol_Text, v4(C_DIM)); ImGui::TextWrapped("aussi : %s", d.alias); ImGui::PopStyleColor(); }
+                    ImGui::TableSetColumnIndex(1); ImGui::TextWrapped("%s", d.description);
+                    ImGui::TableSetColumnIndex(2); ImGui::PushFont(fMono); ImGui::TextWrapped("%s", d.example); ImGui::PopFont();
+                    ImGui::TableSetColumnIndex(3);
+                    ImGui::PushID(i++);
+                    if (ImGui::SmallButton("Copier")) {
+                        std::string ex = d.example;
+                        size_t arrow = ex.find(" →");
+                        ImGui::SetClipboardText((arrow == std::string::npos ? ex : ex.substr(0, arrow)).c_str());
+                        toast("Exemple copié : collez-le dans une cellule.");
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+            }
+            textDim("Astuce : sélectionnez deux cellules (ANT05, ANT07) puis étirez : le pas de 2 est repris (ANT09, ANT11…).");
+            break;
+        }
+        case 3:
+            helpText("La poignée : le petit carré noir en bas à droite de la sélection. Glissez-la vers le bas ; une infobulle montre ce qui va être créé. Maintenez Ctrl pour copier sans incrémenter.");
+            helpText("Sur des variables, avec la colonne Nom sélectionnée : de NOUVELLES variables sont créées sous la sélection. Le dernier nombre du nom est incrémenté (DI_ANT05_DEF_DISJ → DI_ANT06_DEF_DISJ), de même l'adresse (dernier champ : %I0.2.33 → %I0.2.34) et le commentaire. Le type, les attributs et les valeurs initiales sont recopiés.");
+            helpText("Sur le dernier élément d'un tableau : le tableau est AGRANDI (ARRAY[1..22] → ARRAY[1..25]) et les nouvelles valeurs suivent la série.");
+            helpText("Ailleurs : les cellules sous la sélection sont remplies (comme Excel). Nombres : progression (1, 2, 3 ou le pas des deux premières). Textes numérotés : le dernier nombre avance en gardant les zéros (ANT05 → ANT06). Formules : les références relatives se décalent, N() vaut 1, 2, 3…");
+            helpText("Dupliquer × N (Ctrl+Maj+D) : n copies d'une variable avec un motif de nom ({n}, {n:00}), un pas, une adresse et un commentaire numérotés. Les noms déjà pris sont signalés et ignorés.");
+            break;
+        case 4:
+            helpText("Tableaux : ARRAY[a..b] OF type (et ARRAY[a..b,c..d] à plusieurs dimensions). Dépliez pour voir chaque élément [i] et sa valeur initiale. Clic droit › Changer la taille du tableau… ou étirez le dernier élément. Clic droit sur un élément › Insérer / supprimer un élément décale les valeurs suivantes.");
+            helpText("Instances de DDT : les champs viennent de la définition du DDT dans le fichier (section DDTSource). Leur type et leur commentaire sont fixés par le DDT : seule la valeur initiale de chaque champ se modifie, pour cette instance.");
+            helpText("Instances de DFB : les entrées, sorties et variables publiques sont affichées avec leur valeur initiale ; les variables privées ne sont pas modifiables dans Control Expert, elles ne sont pas montrées.");
+            helpText("Types absents du fichier (DDT/DFB de bibliothèque, blocs comme TON) : signalés en ambre, sans blocage. Les définitions DDT/DFB et leur code ST sont recopiés tels quels à l'export.");
+            break;
+        case 5:
+            helpText("Copier (Ctrl+C) met la sélection en texte tabulé : collez-la dans Excel ou le Bloc-notes. Coller (Ctrl+V) accepte un tableau copié depuis Excel (tabulations) ou un fichier texte (une valeur par ligne, ou des « ; »).");
+            helpText("Coller remplit à partir de la cellule active ; si vous collez des noms au-delà de la dernière ligne, de nouvelles variables sont créées. Les cellules non modifiables sont ignorées et comptées.");
+            helpText("Ctrl+Alt+V : coller comme nouvelles variables, en choisissant pour chaque colonne collée s'il s'agit du nom, du type, de l'adresse, de la valeur initiale ou du commentaire.");
+            helpText("Un texte XSY copié depuis un autre fichier (balises <variables …>) est reconnu : ses variables sont ajoutées, renommées si le nom existe déjà.");
+            break;
+        case 6:
+            helpText("Ctrl+F ouvre la recherche, Ctrl+H la recherche et le remplacement. Options : respecter la casse, mot entier, expression régulière, colonne précise, et recherche dans les éléments repliés (valeurs initiales des tableaux et des DDT). Cliquez un résultat pour l'afficher : les parents se déplient. Remplacer tout s'annule d'un seul Ctrl+Z.");
+            break;
+        case 7:
+            helpText("Fichier › Exporter le XSY… écrit un fichier UTF-8 avec fins de ligne Windows, identique à l'original pour tout ce qui n'a pas été modifié (vérifié octet par octet). Les variables modifiées sont réécrites dans le format de Control Expert.");
+            helpText("S'il reste des erreurs (rouge), l'export se fait quand même mais un message vous prévient : Control Expert refusera probablement ces lignes.");
+            helpText("À vérifier lors du premier import d'un fichier qui contient des valeurs initiales ajoutées par XSY Studio : l'ordre des balises variableInit / instanceElementDesc suit la DTD 41 telle que nous la connaissons.");
+            break;
+    }
+    ImGui::EndChild();
+    ImGui::End();
+}
+
+// ------------------------------------------------------------------ raccourcis globaux
+
+void globalShortcuts() {
+    ImGuiIO& io = ImGui::GetIO();
+    if (ImGui::IsKeyPressed(ImGuiKey_F1, false)) { st.showHelp = !st.showHelp; st.helpSection = 0; }
+    if (!io.KeyCtrl) return;
+    bool textActive = ImGui::GetIO().WantTextInput && !st.editing;
+    if (ImGui::IsKeyPressed(ImGuiKey_O, false)) guardThen(Pending::Open);
+    if (ImGui::IsKeyPressed(ImGuiKey_N, false)) guardThen(Pending::New);
+    if (!st.hasSheet) return;
+    if (ImGui::IsKeyPressed(ImGuiKey_S, false)) chooseAndExport();
+    if (ImGui::IsKeyPressed(ImGuiKey_F, false)) openFind(false);
+    if (ImGui::IsKeyPressed(ImGuiKey_H, false)) openFind(true);
+    if (!textActive && !st.editing) {
+        if (ImGui::IsKeyPressed(ImGuiKey_Z, true)) cmdUndo();
+        if (ImGui::IsKeyPressed(ImGuiKey_Y, true)) cmdRedo();
+    }
+}
+
+} // namespace
+
+// ------------------------------------------------------------------ API
+
+void init(float dpiScale) {
+    S = dpiScale > 0 ? dpiScale : 1.0f;
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableKeyboard;   // la grille gère le clavier elle-même
+    static const ImWchar ranges[] = {0x0020, 0x017F, 0x2000, 0x206F, 0x20AC, 0x20AC, 0x2190, 0x21FF, 0x2200, 0x22FF, 0x25A0, 0x25FF, 0};
+    ImFontConfig cfg;
+    cfg.FontDataOwnedByAtlas = false;
+    cfg.OversampleH = 2;
+    fSans = io.Fonts->AddFontFromMemoryTTF((void*)font_sans_regular, (int)font_sans_regular_size, 15.0f * S, &cfg, ranges);
+    fBold = io.Fonts->AddFontFromMemoryTTF((void*)font_sans_semibold, (int)font_sans_semibold_size, 15.0f * S, &cfg, ranges);
+    fMono = io.Fonts->AddFontFromMemoryTTF((void*)font_mono_regular, (int)font_mono_regular_size, 14.0f * S, &cfg, ranges);
+    fBig = io.Fonts->AddFontFromMemoryTTF((void*)font_sans_semibold, (int)font_sans_semibold_size, 24.0f * S, &cfg, ranges);
+    io.FontDefault = fSans;
+    applyTheme();
+    loadRecent();
+    updateTitle();
+}
+
+void openPath(const std::string& path) { guardThen(Pending::OpenRecent, path); }
+
+void frame() {
+    for (auto& f : plat::takeDroppedFiles()) { openPath(f); break; }
+    globalShortcuts();
+    mainMenu();
+    if (st.hasSheet) editorScreen();
+    else homeScreen();
+    dialogs();
+    if (st.hasSheet) findWindow();
+    helpWindow();
+}
+
+bool requestQuit() {
+    if (st.quitOk || !st.hasSheet || !st.sheet.modified) return true;
+    guardThen(Pending::Quit);
+    return false;
+}
+
+bool quitConfirmed() { return st.quitOk; }
+
+void shutdown() {}
+
+} // namespace app
