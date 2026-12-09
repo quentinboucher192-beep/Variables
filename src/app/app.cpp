@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <set>
 #include <sstream>
 #include "../core/sheet.h"
@@ -75,6 +76,8 @@ struct State {
     bool openCtx = false;
     bool gridHovered = false;   // une cellule était survolée à l'image précédente
     int scrollToRow = -1;
+    bool scrollCenter = false;   // centrer la ligne (recherche) plutôt que le défilement minimal
+    bool scrollCol = false;      // amener la colonne courante dans la vue
     int hoverRow = -1, hoverCol = -1;
     float gridTopY = 0, gridBottomY = 0;
     float rowH = 22;
@@ -420,7 +423,8 @@ void selectCell(int r, int c, bool extend) {
     st.cur = {r, c};
     if (!extend) st.anchor = st.cur;
     clampSel();
-    st.scrollToRow = st.cur.row;
+    st.scrollToRow = st.cur.row;   // défilement seulement si la cellule sort de la vue
+    st.scrollCol = true;
 }
 
 std::vector<uint64_t> selectedVarIds() {
@@ -444,6 +448,7 @@ void selectKey(const RowKey& k, int colId) {
     int c = 0;
     for (size_t i = 0; i < st.vis.size(); ++i) if (st.vis[i] == colId) c = (int)i;
     selectCell(r, c, false);
+    st.scrollCenter = true;
 }
 
 // ------------------------------------------------------------------ commandes
@@ -1311,6 +1316,18 @@ void grid() {
             }
         }
         headerMenu();
+        // colonne courante hors de la vue (déplacement au clavier) : défilement horizontal minimal
+        if (st.scrollCol && st.cur.col >= 0 && st.cur.col < (int)st.vis.size()) {
+            ImGuiTable* t = ImGui::GetCurrentTable();
+            int ci = sh.columnIndex(st.vis[st.cur.col]) + 1;
+            if (ci > 0 && ci < t->ColumnsCount) {
+                float left = t->Columns[0].MaxX, right = t->InnerClipRect.Max.x;
+                const ImGuiTableColumn& col = t->Columns[ci];
+                if (col.MinX < left) ImGui::SetScrollX(ImGui::GetScrollX() - (left - col.MinX));
+                else if (col.MaxX > right) ImGui::SetScrollX(ImGui::GetScrollX() + std::min(col.MaxX - right, col.MinX - left));
+            }
+            st.scrollCol = false;
+        }
         // lignes
         ImGuiListClipper clip;
         clip.Begin((int)sh.rows.size(), st.rowH);
@@ -1331,7 +1348,15 @@ void grid() {
                     ImGui::InvisibleButton("##rn", rc.GetSize());
                     if (ImGui::IsItemClicked(0)) { st.anchor = {io.KeyShift ? st.anchor.row : r, 0}; st.cur = {r, (int)st.vis.size() - 1}; st.dragSel = false; }
                     if (ImGui::IsItemHovered()) st.hoverRow = r;
-                    if (r == st.scrollToRow) { ImGui::SetScrollHereY(0.35f); st.scrollToRow = -1; }
+                    if (r == st.scrollToRow) {
+                        float top = ImGui::GetWindowPos().y + st.rowH + 2 * S;   // sous l'en-tête figé
+                        float bottom = ImGui::GetWindowPos().y + ImGui::GetWindowHeight() - ImGui::GetStyle().ScrollbarSize;
+                        if (st.scrollCenter) ImGui::SetScrollHereY(0.35f);
+                        else if (p.y < top) ImGui::SetScrollY(ImGui::GetScrollY() - (top - p.y));
+                        else if (p.y + st.rowH > bottom) ImGui::SetScrollY(ImGui::GetScrollY() + (p.y + st.rowH - bottom));
+                        st.scrollToRow = -1;
+                        st.scrollCenter = false;
+                    }
                 }
                 for (int vi = 0; vi < (int)st.vis.size(); ++vi) {
                     int ci = sh.columnIndex(st.vis[vi]);
@@ -1730,6 +1755,7 @@ void findWindow() {
     bool vis = ImGui::Begin(title, &st.showFind, ImGuiWindowFlags_NoCollapse);
     ImGui::PopStyleColor();
     if (!vis) { ImGui::End(); return; }
+    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) st.showFind = false;
     Sheet& sh = st.sheet;
     labelCol("Rechercher");
     ImGui::SetNextItemWidth(-1);
@@ -1763,9 +1789,19 @@ void findWindow() {
         }
         ImGui::SameLine();
         if (btn("Remplacer tout", true)) {
+            // détail par colonne, pour voir tout de suite si des noms ou des types ont été touchés
+            std::map<int, int> perCol;
+            for (auto& m : sh.find(st.findBuf, st.findOpt)) perCol[m.col]++;
             int n = sh.replaceAll(st.findBuf, st.replBuf, st.findOpt);
             afterChange();
-            toast(std::to_string(n) + " remplacement(s) — Ctrl+Z pour annuler.");
+            std::string detail;
+            for (auto& [c, k] : perCol) {
+                const Column* col = sh.column(c);
+                detail += (detail.empty() ? " (" : ", ") + (col ? col->title : columnLetters(c)) + " : " + std::to_string(k);
+            }
+            if (!detail.empty()) detail += ")";
+            bool risky = perCol.count(0) || perCol.count(1);   // Nom ou Type
+            toast(std::to_string(n) + " remplacement(s)" + detail + " — Ctrl+Z pour annuler.", risky);
             runFind();
         }
     }
@@ -1822,6 +1858,7 @@ void helpWindow() {
     bool vis = ImGui::Begin("Aide — XSY Studio###help", &st.showHelp, ImGuiWindowFlags_NoCollapse);
     ImGui::PopStyleColor();
     if (!vis) { ImGui::End(); return; }
+    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) st.showHelp = false;
     const char* sections[] = {"Démarrage rapide", "Raccourcis clavier", "Formules", "Étirer et dupliquer", "Tableaux, DDT et DFB", "Presse-papier et Excel", "Rechercher / remplacer", "Exporter le XSY"};
     ImGui::BeginChild("##hnav", ImVec2(210 * S, 0), ImGuiChildFlags_Borders);
     ImGui::SetNextItemWidth(-1);
