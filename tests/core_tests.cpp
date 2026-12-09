@@ -167,6 +167,13 @@ static void testSeries() {
     CHECK_EQ(a[1], std::string("%I0.2.32"));
     auto c = continueSeries({"X1"}, 2, true);
     CHECK_EQ(c[1], std::string("X1"));
+    auto mn = continueSeries({"Commande IHM bit 0 - Marche pompe 1", "Commande IHM bit 1 - Marche pompe 2"}, 2, false);
+    CHECK_EQ(mn[0], std::string("Commande IHM bit 2 - Marche pompe 3"));
+    CHECK_EQ(mn[1], std::string("Commande IHM bit 3 - Marche pompe 4"));
+    auto ad = continueSeries({"%MW100.0", "%MW100.1"}, 1, false);
+    CHECK_EQ(ad[0], std::string("%MW100.2"));
+    auto z = continueSeries({"ANT08_S1", "ANT09_S1"}, 2, false);
+    CHECK_EQ(z[1], std::string("ANT11_S1"));
     CHECK_EQ(applyPattern("DI_ANT{n:00}_DEF", 7), std::string("DI_ANT07_DEF"));
 }
 
@@ -226,7 +233,9 @@ static void testDdtChildren() {
     sh.toggle(r);
     CHECK_EQ(sh.rows[r + 1].label, std::string("ESCLAVE"));
     CHECK_EQ(sh.value(sh.rows[r + 1].key, E), std::string("N° esclave"));
-    CHECK(!sh.editable(sh.rows[r + 1].key, E));     // commentaire défini par le type
+    CHECK(!sh.editable(sh.rows[r + 1].key, B));     // type défini par le DDT
+    CHECK(sh.editable(sh.rows[r + 1].key, E));      // commentaire propre à l'instance
+    CHECK(sh.inheritedComment(sh.rows[r + 1].key));
     CHECK(sh.editable(sh.rows[r + 1].key, D));      // valeur initiale de l'instance
     CHECK(sh.set(sh.rows[r + 1].key, D, "12").empty());
     std::string xml = sh.save();
@@ -237,6 +246,64 @@ static void testDdtChildren() {
     std::string err;
     CHECK(Document::load(xml, d2, err));
     CHECK_EQ(d2.save(), xml);
+}
+
+static void testElementComments() {
+    // un commentaire par indice, comme dans Control Expert (tableau de 64 EBOOL)
+    const std::string xsy =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<VariablesExchangeFile>\r\n\t<dataBlock>\r\n"
+        "\t\t<variables name=\"E64A\" typeName=\"ARRAY[0..63] OF EBOOL\" topologicalAddress=\"%M1000\">\r\n"
+        "\t\t\t<comment>Commandes IHM</comment>\r\n"
+        "\t\t\t<instanceElementDesc name=\"[0]\">\r\n\t\t\t\t<comment>Marche pompe 1</comment>\r\n\t\t\t</instanceElementDesc>\r\n"
+        "\t\t\t<instanceElementDesc name=\"[1]\">\r\n\t\t\t\t<comment>Arrêt pompe 1</comment>\r\n\t\t\t\t<value>1</value>\r\n\t\t\t</instanceElementDesc>\r\n"
+        "\t\t</variables>\r\n\t</dataBlock>\r\n</VariablesExchangeFile>\r\n";
+    Document d;
+    std::string err;
+    CHECK(Document::load(xsy, d, err));
+    CHECK_EQ(d.vars[0].elemComments.size(), (size_t)2);
+    for (auto& v : d.vars) v.dirty = true;
+    CHECK_EQ(d.save(), xsy);                          // régénéré à l'identique : rien de perdu
+
+    Sheet sh;
+    if (!loadSheet(sh, xsy)) return;
+    sh.toggle(0);
+    CHECK_EQ(sh.value(sh.rows[1].key, E), std::string("Marche pompe 1"));
+    CHECK_EQ(sh.value(sh.rows[2].key, E), std::string("Arrêt pompe 1"));
+    CHECK(sh.editable(sh.rows[3].key, E));
+    CHECK(sh.set(sh.rows[3].key, E, "Défaut pompe 1").empty());
+    CHECK_EQ(sh.value(sh.rows[3].key, E), std::string("Défaut pompe 1"));
+    // étirer les commentaires [1]..[2] vers le bas : « pompe 1 » numérotée
+    sh.set(sh.rows[4].key, E, "Voyant 4");
+    sh.set(sh.rows[5].key, E, "Voyant 5");
+    sh.applyFill(4, 5, {E}, 8, false);
+    CHECK_EQ(sh.value(sh.rows[8].key, E), std::string("Voyant 8"));
+    std::string out = sh.save();
+    CHECK(out.find("<instanceElementDesc name=\"[2]\">\r\n\t\t\t\t<comment>Défaut pompe 1</comment>") != std::string::npos);
+    CHECK(out.find("<comment>Voyant 7</comment>") != std::string::npos);
+    // éléments écrits dans l'ordre des indices
+    CHECK(out.find("name=\"[2]\"") < out.find("name=\"[3]\""));
+    // insérer un élément avant [1] : les commentaires suivent leurs éléments
+    uint64_t id = sh.doc.vars[0].id;
+    CHECK(sh.insertArrayElement(id, 1, false).empty());
+    CHECK_EQ(sh.doc.vars[0].type, std::string("ARRAY[0..64] OF EBOOL"));
+    CHECK_EQ(*sh.doc.vars[0].elemComment("[2]"), std::string("Arrêt pompe 1"));
+    CHECK(sh.doc.vars[0].elemComment("[1]") == nullptr);
+    CHECK(sh.deleteArrayElement(id, 1).empty());
+    CHECK_EQ(*sh.doc.vars[0].elemComment("[1]"), std::string("Arrêt pompe 1"));
+    // agrandir : les commentaires continuent la série
+    sh.set(sh.rows[sh.rowOf(RowKey{id, "[62]"})].key, E, "Voyant 62");
+    sh.set(sh.rows[sh.rowOf(RowKey{id, "[63]"})].key, E, "Voyant 63");
+    CHECK(sh.resizeArray(id, 0, 65, 0).empty());
+    CHECK_EQ(*sh.doc.vars[0].elemComment("[65]"), std::string("Voyant 65"));
+    // réduire : commentaires des éléments disparus supprimés
+    CHECK(sh.resizeArray(id, 0, 1, 0).empty());
+    CHECK(sh.doc.vars[0].elemComment("[2]") == nullptr);
+    // recherche dans les commentaires d'éléments
+    Sheet::FindOptions o;
+    CHECK_EQ(sh.find("pompe", o).size(), (size_t)2);
+    // effacer revient au commentaire du type (aucun pour un EBOOL)
+    sh.set(sh.rows[1].key, E, "");
+    CHECK(sh.inheritedComment(sh.rows[1].key));
 }
 
 static void testFormulaCellsAndFillDown() {
@@ -355,6 +422,7 @@ int main(int argc, char** argv) {
     testResizeArray();
     testDdtChildren();
     testFormulaCellsAndFillDown();
+    testElementComments();
     testClipboard();
     testFindReplace();
     testValidation();

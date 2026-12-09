@@ -20,8 +20,10 @@ Aide complète dans l'application : **F1** (raccourcis, formules avec exemples, 
 ### Ce que l'on peut faire
 
 - **Arborescence** : triangle à gauche du nom (ou Ctrl+→ / Ctrl+←) ; chaque élément de tableau et chaque
-  champ de DDT / DFB a sa ligne. Les champs définis par le type sont grisés (non modifiables), leurs
-  valeurs initiales restent modifiables (`instanceElementDesc`).
+  champ de DDT / DFB a sa ligne. Le type d'un élément est fixé (grisé) ; sa valeur initiale et son
+  **commentaire** se modifient élément par élément (`instanceElementDesc`) : par exemple un tableau
+  `ARRAY[0..63] OF EBOOL` avec un texte différent pour chaque indice. Tant qu'un élément n'a pas de commentaire
+  propre, celui du type s'affiche en gris ; étirer la colonne Commentaire numérote les textes.
 - **Édition directe** : taper dans une cellule, Entrée / F2 / double-clic pour modifier, Échap pour annuler.
 - **Étirer** : poignée noire en bas à droite de la sélection.
   - sur des variables (colonne Nom comprise) : crée de nouvelles variables, numéros des noms,

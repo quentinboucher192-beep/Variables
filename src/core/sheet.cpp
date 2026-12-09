@@ -182,7 +182,14 @@ bool Sheet::editable(const RowKey& k, int colId) const {
         return true;
     }
     if (c->kind == ColKind::Init) return parseType(doc.typeAt(*v, k.path)).kind == TypeInfo::Elementary;
+    if (c->kind == ColKind::Comment) return !doc.typeAt(*v, k.path).empty();   // commentaire propre à chaque élément
     return false;
+}
+
+bool Sheet::inheritedComment(const RowKey& k) const {
+    if (k.path.empty()) return false;
+    const Variable* v = doc.find(k.var);
+    return v && !v->elemComment(k.path);
 }
 
 std::string Sheet::value(const RowKey& k, int colId) const {
@@ -207,7 +214,7 @@ std::string Sheet::value(const RowKey& k, int colId) const {
         case ColKind::Name: { auto segs = splitPath(k.path); return segs.empty() ? "" : segs.back(); }
         case ColKind::Type: return doc.typeAt(*v, k.path);
         case ColKind::Init: { auto* e = v->elemInit(k.path); return e ? *e : ""; }
-        case ColKind::Comment: return doc.commentAt(*v, k.path);
+        case ColKind::Comment: { auto* e = v->elemComment(k.path); return e ? *e : doc.commentAt(*v, k.path); }
         default: return "";
     }
 }
@@ -264,6 +271,12 @@ std::string Sheet::setDirect(const RowKey& k, int colId, const std::string& val)
         return "";
     }
     if (c->kind == ColKind::Init) { v->setElemInit(k.path, trim(val)); v->dirty = true; return ""; }
+    if (c->kind == ColKind::Comment) {
+        // identique au commentaire du type (ou vide) : l'élément reprend celui du type
+        v->setElemComment(k.path, val == doc.commentAt(*v, k.path) ? "" : val);
+        v->dirty = true;
+        return "";
+    }
     return "cellule non modifiable";
 }
 
@@ -419,6 +432,50 @@ std::vector<std::string> continueSeries(const std::vector<std::string>& s, int c
         double step = m >= 2 ? nums[m - 1] - nums[m - 2] : 1;
         for (int k = 1; k <= count; ++k) out.push_back(formatNumber(nums[m - 1] + step * k));
         return out;
+    }
+    // deux exemples ou plus avec plusieurs nombres : chaque nombre suit son propre pas
+    // (« bit 0 - pompe 1 », « bit 1 - pompe 2 » → « bit 2 - pompe 3 »…)
+    if (m >= 2) {
+        struct Tok { std::vector<std::string> text; std::vector<long long> num; std::vector<size_t> width; };
+        auto split = [](const std::string& x) {
+            Tok t;
+            std::string cur;
+            size_t i = 0;
+            while (i < x.size()) {
+                if (std::isdigit((unsigned char)x[i])) {
+                    size_t j = i;
+                    while (j < x.size() && std::isdigit((unsigned char)x[j])) ++j;
+                    if (j - i > 18) { cur += x.substr(i, j - i); i = j; continue; }
+                    t.text.push_back(cur);
+                    cur.clear();
+                    t.num.push_back(std::stoll(x.substr(i, j - i)));
+                    t.width.push_back(j - i);
+                    i = j;
+                } else cur += x[i++];
+            }
+            t.text.push_back(cur);
+            return t;
+        };
+        Tok a = split(s[m - 2]), b = split(s[m - 1]);
+        if (b.num.size() >= 2 && a.num.size() == b.num.size() && a.text == b.text) {
+            std::vector<long long> d(b.num.size());
+            bool moves = false;
+            for (size_t i = 0; i < d.size(); ++i) { d[i] = b.num[i] - a.num[i]; if (d[i]) moves = true; }
+            if (moves) {
+                for (int k = 1; k <= count; ++k) {
+                    std::string r;
+                    for (size_t i = 0; i < b.num.size(); ++i) {
+                        long long v = b.num[i] + d[i] * k;
+                        std::string n = std::to_string(v < 0 ? -v : v);
+                        bool padded = b.width[i] > 1 && b.width[i] > std::to_string(b.num[i]).size();
+                        while (padded && n.size() < b.width[i]) n.insert(n.begin(), '0');
+                        r += b.text[i] + (v < 0 ? "-" : "") + n;
+                    }
+                    out.push_back(r + b.text.back());
+                }
+                return out;
+            }
+        }
     }
     // textes numérotés : même texte autour du dernier nombre
     std::string u = toUpper(trim(s.back()));
@@ -708,6 +765,26 @@ std::string Sheet::resizeArray(uint64_t id, long lo, long hi, int mode) {
         if (idx == LONG_MIN || (idx >= lo && idx <= hi)) keep.push_back(e);
     }
     v->elemInits = keep;
+    auto inRange = [&](const std::string& path) { std::string rest; long idx = firstIndexOf(path, rest); return idx == LONG_MIN || (idx >= lo && idx <= hi); };
+    v->elemComments.erase(std::remove_if(v->elemComments.begin(), v->elemComments.end(), [&](auto& e) { return !inRange(e.first); }), v->elemComments.end());
+    v->elemAttrs.erase(std::remove_if(v->elemAttrs.begin(), v->elemAttrs.end(), [&](auto& e) { return !inRange(e.first); }), v->elemAttrs.end());
+    // commentaires des nouveaux éléments : suite des derniers (« Voyant 63 » → « Voyant 64 »…), sauf « vides »
+    if (hi > oldHi && mode != 1) {
+        std::vector<std::string> cs;
+        for (long k = std::max(lo, oldHi - 1); k <= oldHi; ++k) {
+            auto* x = v->elemComment("[" + std::to_string(k) + "]");
+            if (x) cs.push_back(*x);
+            else cs.clear();
+        }
+        auto nextC = continueSeries(cs, (int)(hi - oldHi), false);
+        if (!nextC.empty())
+            for (long k = oldHi + 1; k <= hi; ++k) v->elemComments.emplace_back("[" + std::to_string(k) + "]", nextC[k - oldHi - 1]);
+        // sous-éléments de la dernière case (champs d'un DDT) : recopiés
+        std::vector<std::pair<std::string, std::string>> lastSub;
+        for (auto& e : v->elemComments) { std::string rest; if (firstIndexOf(e.first, rest) == oldHi && !rest.empty()) lastSub.emplace_back(rest, e.second); }
+        for (long k = oldHi + 1; k <= hi; ++k)
+            for (auto& ls : lastSub) v->elemComments.emplace_back("[" + std::to_string(k) + "]" + ls.first, ls.second);
+    }
     // nouveaux éléments
     if (hi > oldHi && mode != 1) {
         std::vector<std::pair<std::string, std::string>> lastInits;
@@ -742,11 +819,14 @@ std::string Sheet::insertArrayElement(uint64_t id, long index, bool after) {
     TypeInfo t = parseType(v->type);
     if (t.kind != TypeInfo::Array || t.dims.size() != 1) return "tableau à une dimension attendu";
     long at = after ? index + 1 : index;
-    for (auto& e : v->elemInits) {
+    auto shift = [&](std::string& path) {
         std::string rest;
-        long idx = firstIndexOf(e.first, rest);
-        if (idx != LONG_MIN && idx >= at) e.first = "[" + std::to_string(idx + 1) + "]" + rest;
-    }
+        long idx = firstIndexOf(path, rest);
+        if (idx != LONG_MIN && idx >= at) path = "[" + std::to_string(idx + 1) + "]" + rest;
+    };
+    for (auto& e : v->elemInits) shift(e.first);
+    for (auto& e : v->elemComments) shift(e.first);
+    for (auto& e : v->elemAttrs) shift(e.first);
     v->type = formatArrayType({{t.dims[0].first, t.dims[0].second + 1}}, t.elemType);
     v->dirty = true;
     modified = true;
@@ -770,6 +850,20 @@ std::string Sheet::deleteArrayElement(uint64_t id, long index) {
         else out.push_back(e);
     }
     v->elemInits = out;
+    auto drop = [&](auto& vec) {
+        using V = typename std::decay<decltype(vec)>::type;
+        V res;
+        for (auto& e : vec) {
+            std::string rest;
+            long idx = firstIndexOf(e.first, rest);
+            if (idx == index) continue;
+            if (idx != LONG_MIN && idx > index) res.emplace_back("[" + std::to_string(idx - 1) + "]" + rest, e.second);
+            else res.push_back(e);
+        }
+        vec = res;
+    };
+    drop(v->elemComments);
+    drop(v->elemAttrs);
     v->type = formatArrayType({{t.dims[0].first, t.dims[0].second - 1}}, t.elemType);
     v->dirty = true;
     modified = true;
@@ -985,6 +1079,8 @@ std::vector<Sheet::Match> Sheet::find(const std::string& what, const FindOptions
         }
         if (o.includeCollapsed || expanded.count(vk.str()))
             for (auto& e : v.elemInits) test(RowKey{v.id, e.first}, COL_INIT);
+        if (o.includeCollapsed || expanded.count(vk.str()))
+            for (auto& e : v.elemComments) test(RowKey{v.id, e.first}, COL_COMMENT);
     }
     for (auto& [key, e] : extras) {
         const Column* c = column(key.second);
@@ -1080,6 +1176,8 @@ void Sheet::validate() {
             std::string m = checkInitValue(ti, e.second);
             if (!m.empty()) add(ek, COL_INIT, Severity::Error, m);
         }
+        for (auto& e : v.elemComments)
+            if (doc.typeAt(v, e.first).empty()) add(RowKey{v.id, e.first}, COL_COMMENT, Severity::Warning, "élément inexistant (tableau réduit ?) : " + e.first);
     }
     for (auto& [key, e] : extras) {
         if (e.formula.empty() || e.cache.empty() || e.cache[0] != '#') continue;

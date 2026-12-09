@@ -99,6 +99,7 @@ public:
     std::string value(const RowKey& k, int colId) const;   // valeur affichée
     std::string raw(const RowKey& k, int colId) const;     // formule (affichée) ou valeur
     bool isFormula(const RowKey& k, int colId) const;
+    bool inheritedComment(const RowKey& k) const;   // élément sans commentaire propre (affiche celui du type)
     // Saisie : texte (une formule si commence par '='). Renvoie "" ou un message.
     std::string set(const RowKey& k, int colId, const std::string& text, long n = 0, bool recalc = true);
     std::string setInternalFormula(const RowKey& k, int colId, const std::string& internal, long n);

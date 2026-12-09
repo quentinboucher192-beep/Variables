@@ -34,6 +34,8 @@ struct Variable {
     std::vector<Attr> attrs;                                    // <attribute name=… value=…>
     std::vector<std::pair<std::string, std::string>> xmlAttrs;  // autres attributs de <variables> (conservés)
     std::vector<std::pair<std::string, std::string>> elemInits; // chemin "[1].ESCLAVE" -> valeur
+    std::vector<std::pair<std::string, std::string>> elemComments; // chemin -> commentaire propre à l'élément
+    std::vector<std::pair<std::string, Attr>> elemAttrs;          // chemin -> attribut d'élément (conservé)
     std::vector<std::string> otherChildren;                     // éléments inconnus, texte brut
     std::string raw;                                            // texte d'origine (ligne complète)
     bool dirty = true;                                          // à régénérer à l'export
@@ -43,6 +45,11 @@ struct Variable {
         return nullptr;
     }
     void setElemInit(const std::string& path, const std::string& value);
+    const std::string* elemComment(const std::string& path) const {
+        for (auto& e : elemComments) if (e.first == path) return &e.second;
+        return nullptr;
+    }
+    void setElemComment(const std::string& path, const std::string& text);   // "" = reprend celui du type
     const std::string* attr(const std::string& n) const {
         for (auto& a : attrs) if (a.name == n) return &a.value;
         return nullptr;

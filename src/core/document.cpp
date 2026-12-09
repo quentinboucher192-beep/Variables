@@ -1,6 +1,7 @@
 #include "document.h"
 #include <algorithm>
 #include <cctype>
+#include <map>
 #include "xml.h"
 
 namespace xsy {
@@ -15,6 +16,18 @@ void Variable::setElemInit(const std::string& path, const std::string& value) {
         }
     }
     if (!value.empty()) { elemInits.emplace_back(path, value); dirty = true; }
+}
+
+void Variable::setElemComment(const std::string& path, const std::string& text) {
+    for (auto it = elemComments.begin(); it != elemComments.end(); ++it) {
+        if (it->first == path) {
+            if (text.empty()) elemComments.erase(it);
+            else it->second = text;
+            dirty = true;
+            return;
+        }
+    }
+    if (!text.empty()) { elemComments.emplace_back(path, text); dirty = true; }
 }
 
 void Variable::setAttr(const std::string& n, const std::string& value) {
@@ -62,6 +75,14 @@ static void flattenInits(const XNode& n, const std::string& path, Variable& v) {
         const std::string* nm = k.attr("name");
         std::string p = joinPath(path, nm ? *nm : "?");
         if (const XNode* val = k.child("value")) v.elemInits.emplace_back(p, val->text);
+        if (const XNode* c = k.child("comment")) if (!c->text.empty()) v.elemComments.emplace_back(p, c->text);
+        for (auto& a : k.kids) {
+            if (a.isText || a.name != "attribute") continue;
+            Attr at;
+            if (auto* an = a.attr("name")) at.name = *an;
+            if (auto* av = a.attr("value")) at.value = *av;
+            v.elemAttrs.emplace_back(p, at);
+        }
         flattenInits(k, p, v);
     }
 }
@@ -218,8 +239,9 @@ Document Document::empty() {
 
 struct InitTree {
     std::string name;
-    std::string value;
+    std::string value, comment;
     bool hasValue = false;
+    std::vector<Attr> attrs;
     std::vector<InitTree> kids;
     InitTree& kid(const std::string& n) {
         for (auto& k : kids) if (k.name == n) return k;
@@ -230,6 +252,9 @@ struct InitTree {
 
 static void writeInitTree(std::string& out, const InitTree& t, const std::string& ind, const std::string& eol) {
     out += ind + "<instanceElementDesc name=\"" + xmlEscapeAttr(t.name) + "\">" + eol;
+    // même ordre que pour une variable : comment, attribute*, value, instanceElementDesc*
+    if (!t.comment.empty()) out += ind + "\t<comment>" + xmlEscapeText(t.comment) + "</comment>" + eol;
+    for (auto& a : t.attrs) out += ind + "\t<attribute name=\"" + xmlEscapeAttr(a.name) + "\" value=\"" + xmlEscapeAttr(a.value) + "\"></attribute>" + eol;
     if (t.hasValue) out += ind + "\t<value>" + xmlEscapeText(t.value) + "</value>" + eol;
     for (auto& k : t.kids) writeInitTree(out, k, ind + "\t", eol);
     out += ind + "</instanceElementDesc>" + eol;
@@ -248,14 +273,44 @@ std::string Document::variableXml(const Variable& v) const {
     if (!v.comment.empty()) body += ci + "<comment>" + xmlEscapeText(v.comment) + "</comment>" + eol;
     for (auto& a : v.attrs) body += ci + "<attribute name=\"" + xmlEscapeAttr(a.name) + "\" value=\"" + xmlEscapeAttr(a.value) + "\"></attribute>" + eol;
     if (!v.init.empty()) body += ci + "<variableInit value=\"" + xmlEscapeAttr(v.init) + "\"></variableInit>" + eol;
-    if (!v.elemInits.empty()) {
+    if (!v.elemInits.empty() || !v.elemComments.empty() || !v.elemAttrs.empty()) {
+        // arbre des éléments décrits, dans l'ordre des chemins rencontrés (commentaires d'abord, comme Control Expert les liste)
         InitTree root;
-        for (auto& e : v.elemInits) {
+        auto node = [&](const std::string& path) {
             InitTree* cur = &root;
-            for (auto& seg : splitPath(e.first)) cur = &cur->kid(seg);
-            cur->value = e.second;
-            cur->hasValue = true;
+            for (auto& seg : splitPath(path)) cur = &cur->kid(seg);
+            return cur;
+        };
+        // ordre naturel : indices croissants, champs dans l'ordre de leur type
+        std::vector<std::string> paths;
+        for (auto& e : v.elemComments) paths.push_back(e.first);
+        for (auto& e : v.elemAttrs) paths.push_back(e.first);
+        for (auto& e : v.elemInits) paths.push_back(e.first);
+        std::map<std::string, std::vector<long>> keys;
+        for (auto& p : paths) {
+            if (keys.count(p)) continue;
+            std::vector<long> key;
+            std::string parent;
+            for (auto& seg : splitPath(p)) {
+                if (seg[0] == '[') {
+                    long a = 0;
+                    for (char ch : seg) { if (ch >= '0' && ch <= '9') a = a * 10 + (ch - '0'); else if (ch == ',') { key.push_back(a); a = 0; } }
+                    key.push_back(a);
+                } else {
+                    long pos = 1000000;
+                    auto kids = children(typeAt(v, parent));
+                    for (size_t i = 0; i < kids.size(); ++i) if (!kids[i].isIndex && iequals(kids[i].label, seg)) { pos = (long)i; break; }
+                    key.push_back(pos);
+                }
+                parent = joinPath(parent, seg);
+            }
+            keys[p] = key;
         }
+        std::stable_sort(paths.begin(), paths.end(), [&](const std::string& a, const std::string& b) { return keys[a] < keys[b]; });
+        for (auto& p : paths) node(p);
+        for (auto& e : v.elemComments) node(e.first)->comment = e.second;
+        for (auto& e : v.elemAttrs) node(e.first)->attrs.push_back(e.second);
+        for (auto& e : v.elemInits) { InitTree* n = node(e.first); n->value = e.second; n->hasValue = true; }
         for (auto& k : root.kids) writeInitTree(body, k, ci, eol);
     }
     for (auto& oc : v.otherChildren) body += ci + oc + eol;

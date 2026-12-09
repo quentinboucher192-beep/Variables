@@ -671,6 +671,8 @@ void startEdit(const std::string& initial, bool caretEnd) {
     st.editing = true;
     st.editFocus = true;
     st.editCaretEnd = caretEnd;
+    st.scrollToRow = st.cur.row;   // la cellule doit être affichée pour recevoir la saisie
+    st.scrollCol = true;
 }
 
 void commitEdit(int moveRow, int moveCol) {
@@ -941,6 +943,8 @@ void drawCell(int r, int vi, int colId, const Row& row) {
 
     ImU32 bg = editable ? C_FIELD : C_LOCKED;
     ImU32 fg = editable ? C_TEXT : C_DIM;
+    bool inherited = col && col->kind == ColKind::Comment && sh.inheritedComment(row.key);   // texte venant du type
+    if (inherited) fg = C_DIM;
     if (sel) bg = C_SEL;
     if (iss) { bg = iss->sev == Severity::Error ? C_RED : C_AMBER; fg = iss->sev == Severity::Error ? C_REDTEXT : C_TEXT; }
     dl->AddRectFilled(rc.Min, rc.Max, bg);
@@ -1030,6 +1034,7 @@ void drawCell(int r, int vi, int colId, const Row& row) {
         dl->AddTriangleFilled(rc.Min, rc.Min + ImVec2(7 * S, 0), rc.Min + ImVec2(0, 7 * S), C_ACCENT);
     dl->PopClipRect();
     if (hovered && iss) ImGui::SetTooltip("%s", iss->message.c_str());
+    else if (hovered && inherited && !text.empty()) ImGui::SetTooltip("Commentaire du type (grisé). Tapez un texte pour donner un commentaire propre à cet élément ; effacez-le pour revenir à celui du type.\n\n%s", text.c_str());
     else if (hovered && col && col->kind == ColKind::Comment && ImGui::CalcTextSize(text.c_str()).x > w - 8) ImGui::SetTooltip("%s", text.c_str());
 
     // curseur et sélection
@@ -1938,8 +1943,9 @@ void helpWindow() {
             helpText("Dupliquer × N (Ctrl+Maj+D) : n copies d'une variable avec un motif de nom ({n}, {n:00}), un pas, une adresse et un commentaire numérotés. Les noms déjà pris sont signalés et ignorés.");
             break;
         case 4:
-            helpText("Tableaux : ARRAY[a..b] OF type (et ARRAY[a..b,c..d] à plusieurs dimensions). Dépliez pour voir chaque élément [i] et sa valeur initiale. Clic droit › Changer la taille du tableau… ou étirez le dernier élément. Clic droit sur un élément › Insérer / supprimer un élément décale les valeurs suivantes.");
-            helpText("Instances de DDT : les champs viennent de la définition du DDT dans le fichier (section DDTSource). Leur type et leur commentaire sont fixés par le DDT : seule la valeur initiale de chaque champ se modifie, pour cette instance.");
+            helpText("Tableaux : ARRAY[a..b] OF type (et ARRAY[a..b,c..d] à plusieurs dimensions). Dépliez pour voir chaque élément [i], sa valeur initiale et son commentaire. Clic droit › Changer la taille du tableau… ou étirez le dernier élément. Clic droit sur un élément › Insérer / supprimer un élément décale les valeurs suivantes.");
+            helpText("Instances de DDT : les champs viennent de la définition du DDT dans le fichier (section DDTSource). Leur type est fixé par le DDT ; la valeur initiale et le commentaire de chaque champ se modifient pour cette instance.");
+            helpText("Commentaires des éléments : chaque case d'un tableau (et chaque champ d'une instance) peut avoir son propre commentaire. En gris : le commentaire hérité du type ; tapez par-dessus pour le remplacer, effacez pour revenir au type. Étirer la colonne Commentaire sur les éléments numérote les textes (Voyant 1, Voyant 2…).");
             helpText("Instances de DFB : les entrées, sorties et variables publiques sont affichées avec leur valeur initiale ; les variables privées ne sont pas modifiables dans Control Expert, elles ne sont pas montrées.");
             helpText("Types absents du fichier (DDT/DFB de bibliothèque, blocs comme TON) : signalés en ambre, sans blocage. Les définitions DDT/DFB et leur code ST sont recopiés tels quels à l'export.");
             break;
