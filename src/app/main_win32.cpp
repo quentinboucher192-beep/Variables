@@ -60,34 +60,48 @@ namespace plat {
 
 bool hasNativeDialogs() { return true; }
 
-static const wchar_t* kFilter = L"Fichiers de variables Control Expert (*.xsy)\0*.xsy;*.XSY\0Tous les fichiers (*.*)\0*.*\0";
+struct KindInfo { const wchar_t* filter; const wchar_t* ext; const wchar_t* title; };
+static KindInfo kindInfo(FileKind k, bool save) {
+    switch (k) {
+        case FK_XSY: return {L"Variables Control Expert (*.xsy)\0*.xsy\0Tous les fichiers (*.*)\0*.*\0", L"XSY", L"Exporter le fichier XSY"};
+        case FK_XEF: return {L"Projet Control Expert (*.xef)\0*.xef\0Tous les fichiers (*.*)\0*.*\0", L"XEF", L"Exporter le projet (XEF)"};
+        case FK_ZEF: return {L"Projet Control Expert compressé (*.zef)\0*.zef\0Tous les fichiers (*.*)\0*.*\0", L"ZEF", L"Exporter le projet (ZEF)"};
+        case FK_XDD: return {L"Type de données DDT (*.xdd)\0*.xdd\0Tous les fichiers (*.*)\0*.*\0", L"XDD", L"Exporter le DDT"};
+        case FK_XDB: return {L"Bloc fonction DFB (*.xdb)\0*.xdb\0Tous les fichiers (*.*)\0*.*\0", L"XDB", L"Exporter le DFB"};
+        case FK_TYPES: return {L"DDT, DFB ou projet (*.xdd;*.xdb;*.xef;*.zef;*.xsy)\0*.xdd;*.xdb;*.xef;*.zef;*.xsy\0Tous les fichiers (*.*)\0*.*\0", L"", L"Importer des DDT / DFB"};
+        default: return {L"Fichiers Control Expert (*.xsy;*.xef;*.zef)\0*.xsy;*.xef;*.zef\0Variables (*.xsy)\0*.xsy\0Projet (*.xef;*.zef)\0*.xef;*.zef\0Tous les fichiers (*.*)\0*.*\0",
+                         L"", save ? L"Enregistrer" : L"Ouvrir un fichier XSY ou un projet XEF / ZEF"};
+    }
+}
 
-std::string openFileDialog() {
+std::string openFileDialog(FileKind kind) {
     wchar_t file[4096] = L"";
+    KindInfo ki = kindInfo(kind, false);
     OPENFILENAMEW ofn = {};
     ofn.lStructSize = sizeof ofn;
     ofn.hwndOwner = g_hwnd;
-    ofn.lpstrFilter = kFilter;
+    ofn.lpstrFilter = ki.filter;
     ofn.lpstrFile = file;
     ofn.nMaxFile = (DWORD)(sizeof file / sizeof file[0]);
-    ofn.lpstrTitle = L"Importer un fichier XSY";
+    ofn.lpstrTitle = ki.title;
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
     if (!GetOpenFileNameW(&ofn)) return {};
     return narrow(file);
 }
 
-std::string saveFileDialog(const std::string& suggested) {
+std::string saveFileDialog(const std::string& suggested, FileKind kind) {
     wchar_t file[4096] = L"";
     std::wstring s = widen(suggested);
     if (s.size() < 4000) wcscpy(file, s.c_str());
+    KindInfo ki = kindInfo(kind, true);
     OPENFILENAMEW ofn = {};
     ofn.lStructSize = sizeof ofn;
     ofn.hwndOwner = g_hwnd;
-    ofn.lpstrFilter = kFilter;
+    ofn.lpstrFilter = ki.filter;
     ofn.lpstrFile = file;
     ofn.nMaxFile = (DWORD)(sizeof file / sizeof file[0]);
-    ofn.lpstrDefExt = L"XSY";
-    ofn.lpstrTitle = L"Exporter le fichier XSY";
+    ofn.lpstrDefExt = ki.ext;
+    ofn.lpstrTitle = ki.title;
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
     if (!GetSaveFileNameW(&ofn)) return {};
     return narrow(file);

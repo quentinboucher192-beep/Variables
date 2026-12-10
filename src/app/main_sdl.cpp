@@ -34,8 +34,8 @@ static std::string runCapture(const std::string& cmd) {
     return out;
 }
 
-std::string openFileDialog() { return runCapture("zenity --file-selection --file-filter='XSY | *.XSY *.xsy' 2>/dev/null"); }
-std::string saveFileDialog(const std::string& s) { return runCapture("zenity --file-selection --save --confirm-overwrite --filename='" + s + "' 2>/dev/null"); }
+std::string openFileDialog(FileKind) { return runCapture("zenity --file-selection 2>/dev/null"); }
+std::string saveFileDialog(const std::string& s, FileKind) { return runCapture("zenity --file-selection --save --confirm-overwrite --filename='" + s + "' 2>/dev/null"); }
 
 bool readFile(const std::string& path, std::string& out, std::string& err) {
     std::ifstream f(path, std::ios::binary);

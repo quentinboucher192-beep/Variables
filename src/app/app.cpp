@@ -10,10 +10,14 @@
 #include <regex>
 #include <set>
 #include <sstream>
+#include <memory>
 #include "../core/sheet.h"
+#include "../core/project.h"
+#include "../core/xml.h"
 #define IMGUI_DEFINE_MATH_OPERATORS
 #include "imgui.h"
 #include "imgui_internal.h"
+#include "TextEditor.h"
 #include "platform.h"
 
 extern "C" {
@@ -145,6 +149,8 @@ struct State {
     char attrName[128] = {0}, attrValue[128] = {0};
     char pathBuf[1024] = {0};
     bool pathForSave = false;
+    int pathKind = 0;          // 0 XSY, 2 export projet, 3 import de types, 4 export d'un type
+    int pathSeg = -1;
     // recherche
     char findBuf[256] = {0}, replBuf[256] = {0};
     Sheet::FindOptions findOpt;
@@ -152,6 +158,23 @@ struct State {
     int findIndex = -1;
     char quickBuf[128] = {0};
 } st;
+
+// onglets (Variables XSY / Projet XEF) : voir project_ui.inc
+int gTab = 0;
+float gTabH = 0;
+void switchTab(int t);
+bool looksLikeProject(const std::string& text, const std::string& path);
+void openProjectText(const std::string& text, const std::string& path);
+bool projModified();
+bool curModified();
+void markSaved();
+std::string projTitle();
+void showVarsNode();
+void chooseAndExportProject();
+bool exportProjectTo(const std::string& path);
+void importTypesFrom(const std::string& path);
+void exportTypeTo(int seg, const std::string& path);
+void exportTypeDialog(int seg);
 
 void toast(const std::string& m, bool err = false) {
     st.msg = m;
@@ -319,6 +342,7 @@ void addRecent(const std::string& p) {
 // ------------------------------------------------------------------ ouverture / export
 
 void updateTitle() {
+    if (gTab == 1) { std::string t = projTitle(); plat::setWindowTitle(t.empty() ? "XSY Studio" : t); return; }
     if (!st.hasSheet) { plat::setWindowTitle("XSY Studio"); return; }
     std::string n = st.sheet.filePath.empty() ? "nouveau fichier" : plat::fileName(st.sheet.filePath);
     plat::setWindowTitle((st.sheet.modified ? "* " : "") + n + " — XSY Studio");
@@ -350,10 +374,17 @@ bool loadText(const std::string& text, const std::string& path) {
 void doOpenPath(const std::string& path) {
     std::string text, err;
     if (!plat::readFile(path, text, err)) { toast("Impossible d'ouvrir le fichier : " + err, true); return; }
-    loadText(text, path);
+    int target = looksLikeProject(text, path) ? 1 : 0;
+    if (target != gTab) {
+        switchTab(target);
+        if (curModified()) { st.pending = Pending::OpenRecent; st.pendingPath = path; st.openUnsaved = true; return; }
+    }
+    if (target == 1) openProjectText(text, path);
+    else loadText(text, path);
 }
 
 void doNew() {
+    switchTab(0);
     st.sheet = Sheet();
     st.sheet.load(Document::empty(), "");
     st.hasSheet = true;
@@ -363,15 +394,16 @@ void doNew() {
     updateTitle();
 }
 
-void askPath(bool forSave) {
+void askPath(bool forSave, int kind = 0) {
     st.pathForSave = forSave;
+    st.pathKind = kind;
     std::snprintf(st.pathBuf, sizeof st.pathBuf, "%s", forSave && !st.sheet.filePath.empty() ? st.sheet.filePath.c_str() : "");
     st.openPathPrompt = true;
 }
 
 void chooseAndOpen() {
     if (!plat::hasNativeDialogs()) { askPath(false); return; }
-    std::string p = plat::openFileDialog();
+    std::string p = plat::openFileDialog(plat::FK_ANY);
     if (!p.empty()) doOpenPath(p);
 }
 
@@ -389,6 +421,7 @@ bool exportTo(const std::string& path) {
 }
 
 void chooseAndExport() {
+    if (gTab == 1) { chooseAndExportProject(); return; }
     if (!plat::hasNativeDialogs()) { askPath(true); return; }
     std::string p = plat::saveFileDialog(st.sheet.filePath.empty() ? "variables.XSY" : st.sheet.filePath);
     if (!p.empty()) exportTo(p);
@@ -400,7 +433,7 @@ void copyXsy() {
 }
 
 void guardThen(Pending p, const std::string& path = "") {
-    if (st.hasSheet && st.sheet.modified) { st.pending = p; st.pendingPath = path; st.openUnsaved = true; return; }
+    if (curModified()) { st.pending = p; st.pendingPath = path; st.openUnsaved = true; return; }
     switch (p) {
         case Pending::Open: chooseAndOpen(); break;
         case Pending::New: doNew(); break;
@@ -743,6 +776,7 @@ void captureFindScope() {
 }
 
 void openFind(bool replace) {
+    showVarsNode();
     // une plage sélectionnée (plus d'une cellule) : on cherche dedans, comme Excel
     bool range = selR0() != selR1() || selC0() != selC1();
     if (range) { captureFindScope(); st.findOpt.selectionOnly = true; }
@@ -1055,11 +1089,11 @@ void mainMenu() {
     if (!ImGui::BeginMainMenuBar()) return;
     bool hs = st.hasSheet;
     if (ImGui::BeginMenu("Fichier")) {
-        if (menuItem("Importer un fichier XSY…", "Ctrl+O")) guardThen(Pending::Open);
+        if (menuItem("Ouvrir un fichier XSY ou un projet XEF / ZEF…", "Ctrl+O")) guardThen(Pending::Open);
         if (menuItem("Coller un XSY / un tableau depuis le presse-papier")) guardThen(Pending::PasteXsyHome);
         if (menuItem("Nouveau fichier vide", "Ctrl+N")) guardThen(Pending::New);
         ImGui::Separator();
-        if (menuItem("Exporter le XSY…", "Ctrl+S", false, hs)) chooseAndExport();
+        if (menuItem(gTab == 1 ? "Exporter le projet (XEF / ZEF)…" : "Exporter le XSY…", "Ctrl+S", false, hs)) chooseAndExport();
         if (menuItem("Copier le XSY complet", "Ctrl+Maj+C", false, hs)) copyXsy();
         if (menuItem("Copier les variables sélectionnées en XSY", nullptr, false, hs)) {
             ImGui::SetClipboardText(st.sheet.selectionXsy(selectedVarIds()).c_str());
@@ -1117,6 +1151,8 @@ void mainMenu() {
         if (menuItem("Étirer et dupliquer")) { st.showHelp = true; st.helpSection = 3; }
         if (menuItem("Tableaux, DDT et DFB")) { st.showHelp = true; st.helpSection = 4; }
         if (menuItem("Carte mémoire")) { st.showHelp = true; st.helpSection = 8; }
+        if (menuItem("Projet XEF / ZEF")) { st.showHelp = true; st.helpSection = 9; }
+        if (menuItem("Ladder et Grafcet")) { st.showHelp = true; st.helpSection = 10; }
         ImGui::Separator();
         if (menuItem("À propos de XSY Studio")) st.openAbout = true;
         ImGui::EndMenu();
@@ -1128,8 +1164,8 @@ void mainMenu() {
 
 void homeScreen() {
     ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(vp->WorkPos);
-    ImGui::SetNextWindowSize(vp->WorkSize);
+    ImGui::SetNextWindowPos(vp->WorkPos + ImVec2(0, gTabH));
+    ImGui::SetNextWindowSize(vp->WorkSize - ImVec2(0, gTabH));
     ImGui::Begin("##home", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
     float W = std::min(980.0f * S, ImGui::GetContentRegionAvail().x - 40 * S);
     float x0 = (ImGui::GetContentRegionAvail().x - W) * 0.5f + ImGui::GetCursorPosX();
@@ -1404,13 +1440,15 @@ void gridKeyboard() {
     }
 }
 
-void editorToolbar() {
-    if (btn("Ouvrir…")) guardThen(Pending::Open);
-    ImGui::SameLine();
-    if (btn("Exporter XSY…", true)) chooseAndExport();
-    ImGui::SameLine();
-    if (btn("Copier le XSY")) copyXsy();
-    ImGui::SameLine(0, 16 * S);
+void editorToolbar(bool full = true) {
+    if (full) {
+        if (btn("Ouvrir…")) guardThen(Pending::Open);
+        ImGui::SameLine();
+        if (btn("Exporter XSY…", true)) chooseAndExport();
+        ImGui::SameLine();
+        if (btn("Copier le XSY")) copyXsy();
+        ImGui::SameLine(0, 16 * S);
+    }
     if (btn("Annuler", false, ImVec2(0, 0), st.sheet.canUndo())) cmdUndo();
     if (ImGui::IsItemHovered() && st.sheet.canUndo()) ImGui::SetTooltip("Ctrl+Z : %s", st.sheet.undoLabel().c_str());
     ImGui::SameLine();
@@ -1821,8 +1859,8 @@ void grid() {
 
 void editorScreen() {
     ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(vp->WorkPos);
-    ImGui::SetNextWindowSize(vp->WorkSize);
+    ImGui::SetNextWindowPos(vp->WorkPos + ImVec2(0, gTabH));
+    ImGui::SetNextWindowSize(vp->WorkSize - ImVec2(0, gTabH));
     ImGui::Begin("##editor", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
     editorToolbar();
     formulaBar();
@@ -2233,13 +2271,18 @@ void dialogs() {
         ImGui::EndPopup();
     }
     // ----- chemin (sans boîte de dialogue du système)
-    if (beginModal(st.pathForSave ? "Exporter vers…" : "Ouvrir un fichier XSY", st.openPathPrompt, 640)) {
+    if (beginModal(st.pathForSave ? "Exporter vers…" : "Ouvrir un fichier", st.openPathPrompt, 640)) {
         ImGui::TextUnformatted("Chemin du fichier :");
         ImGui::SetNextItemWidth(-1);
         if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
         bool enter = ImGui::InputText("##path", st.pathBuf, sizeof st.pathBuf, ImGuiInputTextFlags_EnterReturnsTrue);
         if (btn("OK", true, ImVec2(110 * S, 0)) || enter) {
-            if (st.pathForSave) exportTo(st.pathBuf); else doOpenPath(st.pathBuf);
+            switch (st.pathKind) {
+                case 2: exportProjectTo(st.pathBuf); break;
+                case 3: importTypesFrom(st.pathBuf); break;
+                case 4: exportTypeTo(st.pathSeg, st.pathBuf); break;
+                default: if (st.pathForSave) exportTo(st.pathBuf); else doOpenPath(st.pathBuf);
+            }
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
@@ -2251,13 +2294,18 @@ void dialogs() {
         ImGui::TextWrapped("Le fichier a été modifié depuis le dernier export. Exporter avant de continuer ?");
         Pending p = st.pending;
         auto proceed = [&]() {
-            st.sheet.modified = false;
+            markSaved();
             ImGui::CloseCurrentPopup();
             guardThen(p, st.pendingPath);
         };
         if (btn("Exporter…", true, ImVec2(120 * S, 0))) {
-            std::string path = plat::hasNativeDialogs() ? plat::saveFileDialog(st.sheet.filePath.empty() ? "variables.XSY" : st.sheet.filePath) : st.sheet.filePath;
-            if (!path.empty() && exportTo(path)) proceed();
+            if (gTab == 1) {
+                ImGui::CloseCurrentPopup();
+                chooseAndExportProject();
+            } else {
+                std::string path = plat::hasNativeDialogs() ? plat::saveFileDialog(st.sheet.filePath.empty() ? "variables.XSY" : st.sheet.filePath) : st.sheet.filePath;
+                if (!path.empty() && exportTo(path)) proceed();
+            }
         }
         ImGui::SameLine();
         if (btn("Ne pas exporter", false, ImVec2(150 * S, 0))) proceed();
@@ -2944,7 +2992,7 @@ void helpWindow() {
     ImGui::PopStyleColor();
     if (!vis) { ImGui::End(); return; }
     if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) st.showHelp = false;
-    const char* sections[] = {"Démarrage rapide", "Raccourcis clavier", "Formules", "Étirer et dupliquer", "Tableaux, DDT et DFB", "Presse-papier et Excel", "Rechercher, remplacer, trier, filtrer", "Exporter le XSY", "Carte mémoire"};
+    const char* sections[] = {"Démarrage rapide", "Raccourcis clavier", "Formules", "Étirer et dupliquer", "Tableaux, DDT et DFB", "Presse-papier et Excel", "Rechercher, remplacer, trier, filtrer", "Exporter le XSY", "Carte mémoire", "Projet XEF / ZEF", "Ladder (LD)", "Grafcet (SFC)"};
     ImGui::BeginChild("##hnav", ImVec2(210 * S, 0), ImGuiChildFlags_Borders);
     ImGui::SetNextItemWidth(-1);
     ImGui::InputTextWithHint("##hs", "Rechercher une formule…", st.helpSearch, sizeof st.helpSearch);
@@ -3058,10 +3106,28 @@ void helpWindow() {
             helpText("Onglet E/S, et bouton « Liste des variables » des zones mémoire : les variables en arbre. Les E/S sont regroupées par module (rack.module, ex. 0.3 pour %I0.3.x et %IW0.3.x, avec le détail %I ×44 · %IW ×4), les voies triées dans l'ordre. Chaque tableau ou DDT se déplie jusqu'à ses éléments avec leur adresse calculée (%MW203 pour l'élément [3] d'un tableau d'INT en %MW200 ; tableaux de BYTE : octet 0 / octet 1 de chaque mot ; champs de DDT : adresse estimée, notée ≈). Filtre, Tout déplier / Tout replier, clic sur une ligne : aller à la ligne dans la grille.");
             helpText("« Chercher N mots libres à partir de… » donne la première plage libre assez grande (départ pair en option pour les DINT et REAL), la surligne et permet de copier son adresse. La duplication d'un groupe signale aussi les adresses qui chevauchent des variables existantes.");
             break;
+        case 9:
+            helpText("Deux onglets en haut de la fenêtre : « Variables (XSY) » pour un fichier de variables, « Projet (XEF / ZEF) » pour un programme complet exporté de Control Expert (Fichier › Exporter le projet, format .XEF ou .ZEF). Ouvrir un XEF ou un ZEF bascule tout seul sur l'onglet Projet ; chaque onglet garde son fichier et ses modifications.");
+            helpText("L'arbre de gauche montre tout le projet : configuration matérielle (lecture), variables (la même grille que l'onglet XSY : formules, étirement, filtres…), DDT, DFB, sections par tâche dans l'ordre d'exécution (ST, LD, SFC), fonctions de bibliothèque utilisées. Clic droit sur une section ou un type : renommer, dupliquer, monter / descendre, exporter, supprimer.");
+            helpText("Sections : + Section ST / LD / SFC (placée juste après la section choisie), Dupliquer (ST et LD), Renommer, Supprimer, ↑ ↓ pour changer l'ordre d'exécution. Le code ST s'édite dans un éditeur coloré (numéros de ligne, survol d'une variable : type, adresse, commentaire). « Copier la sélection vers… » ajoute les lignes choisies à la fin d'une autre section, d'une action / transition SFC ou du code d'un DFB.");
+            helpText("DDT : tableau des champs (nom, type, valeur initiale, commentaire ; ajouter, monter, descendre, supprimer). DFB : un onglet par famille de variables — Entrées, Sorties, Entrées/sorties (broches numérotées automatiquement), Publiques, Privées — et un onglet Code. Renommer un type met à jour les variables et les champs qui l'utilisent.");
+            helpText("Importer DDT / DFB… lit n'importe quel fichier Control Expert qui en contient (.XDD, .XDB, .XEF, .ZEF, .XSY) ; Exporter le type… écrit un .XDD (DDT) ou un .XDB (DFB, avec les DDT dont il a besoin).");
+            helpText("Vue XML (expert) : le texte exact de l'élément, modifiable, vérifié avant d'être appliqué. Annuler / Rétablir (Ctrl+Z / Ctrl+Y) couvrent toutes les opérations du projet.");
+            helpText("Export : Exporter le XEF… écrit un .XEF ou un .ZEF selon l'extension choisie. Ce qui n'a pas été modifié est réécrit à l'octet près. À la réimportation, Control Expert recalcule les DFB modifiés ; contrôlez-les avec Générer le projet.");
+            break;
+        case 10:
+            helpText("Ladder : choisissez un outil en haut du schéma (contact NO, NF, front montant P, front descendant N, bobine, bobine S, bobine R, liaison horizontale, liaison verticale, gomme), puis cliquez dans la grille. Après un contact ou une bobine, tapez la variable : des propositions viennent de la table des variables (BOOL et EBOOL d'abord). Une bobine est reliée automatiquement au dernier élément de sa ligne.");
+            helpText("OU (branches en parallèle) : placez le second contact sur la ligne du dessous, puis l'outil Liaison verticale sur la cellule du haut, à l'endroit où les branches se rejoignent : la liaison part du bord droit de cette cellule vers la ligne du dessous. La liaison horizontale se trace aussi en glissant la souris.");
+            helpText("Clic sur une cellule (outil Sélection) : son type, sa variable et sa liaison verticale se modifient à droite ; flèches pour se déplacer, Suppr pour effacer, Entrée pour saisir la variable. Clic droit : insérer ou supprimer une ligne. Les blocs (TON, TP, DFB…) et commentaires existants sont conservés et suivent les lignes insérées ; leurs paramètres (ex. PT = t#2s) se modifient dans le panneau de droite. Le panneau liste aussi ce qui est à corriger (variable manquante, bobine reliée à rien).");
+            helpText("Grafcet : + Étape ajoute une étape et sa transition après l'étape choisie (cliquez une étape dans le graphe pour la choisir). Renommer dans le champ Étape, Initiale, Supprimer l'étape, + Action… (N, P1, P0, S, R) ; cliquez une action ou une transition du graphe pour écrire son code ST à droite. Une condition de transition est une expression ST (ex. GEN_REPRISE_DEMANDEE AND NOT GEN_DEF_AU). « Renvoi vers » choisit l'étape visée en fin de séquence.");
+            helpText("L'éditeur de Grafcet traite les séquences simples (une colonne d'étapes terminée par un renvoi). Un Grafcet avec divergences ET / OU s'affiche, ses actions et conditions se modifient, et sa structure se modifie par la vue XML.");
+            break;
     }
     ImGui::EndChild();
     ImGui::End();
 }
+
+#include "project_ui.inc"
 
 // ------------------------------------------------------------------ raccourcis globaux
 
@@ -3083,8 +3149,9 @@ void globalShortcuts() {
         else openFilterLater = curColId();
     }
     if (!textActive && !st.editing) {
-        if (ImGui::IsKeyPressed(ImGuiKey_Z, true)) cmdUndo();
-        if (ImGui::IsKeyPressed(ImGuiKey_Y, true)) cmdRedo();
+        bool projUndoKeys = gTab == 1 && P.node != ProjUI::N_VARS;
+        if (ImGui::IsKeyPressed(ImGuiKey_Z, true)) { if (projUndoKeys) projUndo(false); else cmdUndo(); }
+        if (ImGui::IsKeyPressed(ImGuiKey_Y, true)) { if (projUndoKeys) projUndo(true); else cmdRedo(); }
     }
 }
 
@@ -3118,7 +3185,9 @@ void frame() {
     for (auto& f : plat::takeDroppedFiles()) { openPath(f); break; }
     globalShortcuts();
     mainMenu();
-    if (st.hasSheet) editorScreen();
+    tabBar();
+    if (gTab == 1) projectScreen();
+    else if (st.hasSheet) editorScreen();
     else homeScreen();
     dialogs();
     if (st.hasSheet) findWindow();
@@ -3127,7 +3196,11 @@ void frame() {
 }
 
 bool requestQuit() {
-    if (st.quitOk || !st.hasSheet || !st.sheet.modified) return true;
+    if (st.quitOk) return true;
+    bool xsyMod = gTab == 0 ? (st.hasSheet && st.sheet.modified) : (gOther.hasSheet && gOther.sheet.modified);
+    bool prMod = projModified();
+    if (!xsyMod && !prMod) return true;
+    if (!curModified()) switchTab(gTab == 0 ? 1 : 0);
     guardThen(Pending::Quit);
     return false;
 }

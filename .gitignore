@@ -2,3 +2,7 @@ build/
 build-*/
 dist/
 *.o
+
+# projets réels (fichiers clients) : jamais publiés
+tests/fixtures/projet.XEF
+tests/fixtures/*.ZEF

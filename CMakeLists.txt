@@ -12,15 +12,18 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 # ---------------------------------------------------------------- cœur (sans interface, testable partout)
+add_library(miniz STATIC third_party/miniz/miniz.c third_party/miniz/miniz_tdef.c third_party/miniz/miniz_tinfl.c third_party/miniz/miniz_zip.c)
+target_include_directories(miniz PUBLIC third_party/miniz)
 add_library(xsycore STATIC
-  src/core/xml.cpp src/core/types.cpp src/core/document.cpp src/core/formula.cpp src/core/sheet.cpp)
+  src/core/xml.cpp src/core/types.cpp src/core/document.cpp src/core/formula.cpp src/core/sheet.cpp src/core/project.cpp src/core/ladder.cpp src/core/sfc.cpp)
 target_include_directories(xsycore PUBLIC src/core)
+target_link_libraries(xsycore PUBLIC miniz)
 
 # ---------------------------------------------------------------- tests
 add_executable(xsy_tests tests/core_tests.cpp)
 target_link_libraries(xsy_tests PRIVATE xsycore)
 enable_testing()
-add_test(NAME core COMMAND xsy_tests ${CMAKE_SOURCE_DIR}/tests/fixtures/variables.XSY)
+add_test(NAME core COMMAND xsy_tests ${CMAKE_SOURCE_DIR}/tests/fixtures/variables.XSY ${CMAKE_SOURCE_DIR}/tests/fixtures/projet.XEF)
 
 # ---------------------------------------------------------------- polices intégrées
 include(cmake/embed_fonts.cmake)
@@ -31,7 +34,7 @@ embed_font(${FONTS_C}
   font_mono_regular=${CMAKE_SOURCE_DIR}/resources/fonts/IBMPlexMono-Regular.ttf)
 
 set(IMGUI_DIR ${CMAKE_SOURCE_DIR}/third_party/imgui)
-set(IMGUI_SRC ${IMGUI_DIR}/imgui.cpp ${IMGUI_DIR}/imgui_draw.cpp ${IMGUI_DIR}/imgui_tables.cpp ${IMGUI_DIR}/imgui_widgets.cpp)
+set(IMGUI_SRC ${CMAKE_SOURCE_DIR}/third_party/texteditor/TextEditor.cpp ${IMGUI_DIR}/imgui.cpp ${IMGUI_DIR}/imgui_draw.cpp ${IMGUI_DIR}/imgui_tables.cpp ${IMGUI_DIR}/imgui_widgets.cpp)
 
 # ---------------------------------------------------------------- application
 if(WIN32)
@@ -51,4 +54,4 @@ else()
     ${IMGUI_DIR}/backends/imgui_impl_sdl2.cpp ${IMGUI_DIR}/backends/imgui_impl_opengl3.cpp)
   target_link_libraries(XSYStudio PRIVATE xsycore SDL2::SDL2 OpenGL::GL ${CMAKE_DL_LIBS})
 endif()
-target_include_directories(XSYStudio PRIVATE ${IMGUI_DIR} ${IMGUI_DIR}/backends src)
+target_include_directories(XSYStudio PRIVATE ${IMGUI_DIR} ${IMGUI_DIR}/backends src third_party/texteditor)

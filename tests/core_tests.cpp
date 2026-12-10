@@ -6,6 +6,9 @@
 #include <string>
 #include "document.h"
 #include "formula.h"
+#include "project.h"
+#include "miniz.h"
+#include <cstring>
 #include "sheet.h"
 #include "types.h"
 
@@ -706,6 +709,326 @@ static void testColumnFilters() {
     CHECK_EQ(rowNames(sh), std::string("DI1,DI2"));
 }
 
+
+// ------------------------------------------------------------------ projet XEF / ZEF
+
+static int secIndex(const Project& p, const std::string& name) { return p.find("section", name); }
+
+static std::string sectionList(const Project& p) {
+    std::string o;
+    for (int i : p.sections()) o += p.segs[i].name + ":" + std::to_string(p.segs[i].order) + " ";
+    return o;
+}
+
+static void testLadder(const std::string& path) {
+    std::string text = readAll(path);
+    if (text.empty()) return;
+    Project p;
+    Document d;
+    std::string err;
+    CHECK(Project::load(text, p, d, err));
+    // relire puis réécrire chaque réseau LD sans modification : texte identique
+    int nld = 0;
+    for (int i : p.sections()) {
+        if (p.segs[i].lang != Lang::LD) continue;
+        ++nld;
+        std::string before = p.segs[i].raw;
+        LdGrid g = parseLd(before);
+        CHECK(g.editable);
+        if (!g.editable) std::printf("  LD %s : %s\n", p.segs[i].name.c_str(), g.why.c_str());
+        CHECK(p.setLd(i, g));
+        CHECK(p.segs[i].raw == before);
+    }
+    CHECK_EQ(nld, 3);
+    CHECK(p.saveXef(d) == text);
+    // S04_GENERAL : bloc TON en (3, 6) sur 2 cellules et 4 lignes
+    int s4 = secIndex(p, "S04_GENERAL");
+    LdGrid g = parseLd(p.segs[s4].raw);
+    CHECK(g.rows.size() > 10);
+    CHECK(g.rows[6][3].k == LdCell::Block);
+    CHECK_EQ(g.rows[6][3].span, 2);
+    CHECK_EQ(g.rows[6][3].blockType, std::string("TON"));
+    CHECK_EQ(g.rows[6][4].covered, 1);
+    CHECK_EQ(g.rows[8][3].covered, 2);
+    {
+        auto pins = ldPins(g.rows[6][3].raw);
+        CHECK_EQ(pins.size(), (size_t)6);
+        CHECK(pins[2].formal == "PT" && pins[2].value == "t#2s" && pins[2].input);
+        std::string r2 = ldSetPin(g.rows[6][3].raw, "PT", true, "t#5s");
+        CHECK(r2.find("formalParameter=\"PT\" effectiveParameter=\"t#5s\"") != std::string::npos);
+        r2 = ldSetPin(r2, "Q", false, "X_Q");
+        CHECK_EQ(ldPins(r2)[4].value, std::string("X_Q"));
+        CHECK_EQ(ldPins(ldSetPin(r2, "PT", true, ""))[2].value, std::string());
+    }
+    // une ligne insérée au-dessus : le bloc descend d'une ligne, les commentaires aussi
+    g.insertRow(0);
+    CHECK(p.setLd(s4, g));
+    CHECK(p.segs[s4].raw.find("<objPosition posX=\"3\" posY=\"7\">") != std::string::npos);
+    // nouvelle section LD : un contact NO en série avec un NF, en parallèle d'un front montant, sur une bobine S
+    int n = p.addSection("S99_LD", Lang::LD, "MAST", s4);
+    LdGrid h = parseLd(p.segs[n].raw);
+    CHECK(h.editable);
+    h.ensureRows(2);
+    h.rows[0][0].k = LdCell::Contact; h.rows[0][0].type = "openContact"; h.rows[0][0].var = "A";
+    h.rows[0][1].k = LdCell::Contact; h.rows[0][1].type = "closedContact"; h.rows[0][1].var = "B"; h.rows[0][1].vlink = true;
+    for (int c = 2; c < 10; ++c) h.rows[0][c].k = LdCell::HLink;
+    h.rows[0][10].k = LdCell::Coil; h.rows[0][10].type = "setCoil"; h.rows[0][10].var = "Q";
+    h.rows[1][0].k = LdCell::Contact; h.rows[1][0].type = "PContact"; h.rows[1][0].var = "C";
+    h.rows[1][1].k = LdCell::HLink;
+    CHECK(h.problems().empty());
+    CHECK(p.setLd(n, h));
+    const std::string& raw = p.segs[n].raw;
+    CHECK(raw.find("<shortCircuit>") != std::string::npos);
+    CHECK(raw.find("<HLink nbCells=\"8\"></HLink>") != std::string::npos);
+    CHECK(raw.find("<emptyCell nbCells=\"9\"></emptyCell>") != std::string::npos);
+    CHECK(raw.find("typeCoil=\"setCoil\" coilVariableName=\"Q\"") != std::string::npos);
+    std::string out = p.saveXef(d);
+    Project q; Document e;
+    CHECK(Project::load(out, q, e, err));
+    LdGrid k = parseLd(q.segs[secIndex(q, "S99_LD")].raw);
+    CHECK(k.rows.size() == 2 && k.rows[0][1].vlink && k.rows[1][0].type == "PContact" && k.rows[0][10].var == "Q");
+    CHECK(q.saveXef(e) == out);
+    // contrôles
+    h.rows[1][5].k = LdCell::Coil;
+    auto pb = h.problems();
+    CHECK_EQ(pb.size(), (size_t)2);   // bobine sans variable, et reliée à rien
+}
+
+static void testSfc(const std::string& path) {
+    std::string text = readAll(path);
+    if (text.empty()) return;
+    Project p;
+    Document d;
+    std::string err;
+    CHECK(Project::load(text, p, d, err));
+    int s5 = secIndex(p, "S05_SEQ_REPRISE");
+    std::string before = p.segs[s5].raw;
+    SfcChart c = parseSfc(before);
+    CHECK(c.editable);
+    if (!c.editable) std::printf("  SFC : %s\n", c.why.c_str());
+    CHECK_EQ(c.steps.size(), (size_t)4);
+    CHECK(c.steps[0].initial && c.steps[0].name == "S05_INIT");
+    CHECK_EQ(c.steps[1].actions.size(), (size_t)2);
+    CHECK_EQ(c.trans[1].name, std::string("S05_ATTENTE_REPRISE"));
+    CHECK_EQ(c.jump, std::string("S05_INIT"));
+    CHECK(c.problems().empty());
+    // réécriture sans modification : identique
+    CHECK(p.setSfc(s5, c, err));
+    CHECK(p.segs[s5].raw == before);
+    CHECK(p.saveXef(d) == text);
+    // nouvelle étape après S05_ATTENTE, avec une action P1, et sa transition
+    SfcStep st;
+    st.name = p.uniqueName("S05_PAUSE");
+    st.actions.push_back({"P1", p.uniqueName("S05_PAUSE_P1"), ""});
+    SfcTrans tr;
+    tr.name = p.uniqueName("S05_PAUSE_REPRISE");
+    c.steps.insert(c.steps.begin() + 2, st);
+    c.trans.insert(c.trans.begin() + 2, tr);
+    CHECK(p.setSfc(s5, c, err));
+    SfcChart c2 = parseSfc(p.segs[s5].raw);
+    CHECK(c2.editable);
+    CHECK_EQ(c2.steps.size(), (size_t)5);
+    CHECK_EQ(c2.steps[2].name, std::string("S05_PAUSE"));
+    CHECK_EQ(c2.steps[3].name, std::string("S05_REPRISE"));
+    CHECK(p.segs[s5].raw.find("<actionSource name=\"S05_PAUSE_P1\">") != std::string::npos);
+    CHECK(p.segs[s5].raw.find("<transitionSource name=\"S05_PAUSE_REPRISE\">") != std::string::npos);
+    bool hasCode = false;
+    for (auto& b : p.segs[s5].code) hasCode |= b.name == "S05_PAUSE_REPRISE";
+    CHECK(hasCode);
+    // suppression de l'étape : ses sections disparaissent
+    c2.steps.erase(c2.steps.begin() + 2);
+    c2.trans.erase(c2.trans.begin() + 2);
+    CHECK(p.setSfc(s5, c2, err));
+    CHECK(p.segs[s5].raw.find("S05_PAUSE") == std::string::npos);
+    CHECK(p.saveXef(d) == text);
+    // nouvelle section SFC
+    int n = p.addSection("S11_SEQ", Lang::SFC, "MAST", s5);
+    CHECK(n >= 0 && p.segs[n].tag == "SFCProgram" && p.segs[n].lang == Lang::SFC);
+    SfcChart g = parseSfc(p.segs[n].raw);
+    CHECK(g.editable);
+    CHECK(g.steps.size() == 1 && g.steps[0].initial && g.jump == g.steps[0].name);
+    CHECK_EQ(p.segs[n].code.size(), (size_t)1);
+    std::string out = p.saveXef(d);
+    Project q; Document e;
+    CHECK(Project::load(out, q, e, err));
+    int m = secIndex(q, "S11_SEQ");
+    CHECK(m >= 0 && q.segs[m].lang == Lang::SFC);
+    CHECK(q.saveXef(e) == out);
+    CHECK(out.find("<sectionDesc name=\"S11_SEQ\"") != std::string::npos);
+}
+
+static void testProject(const std::string& path) {
+    std::string text = readAll(path);
+    if (text.empty()) { std::printf("(projet XEF absent : tests du projet ignorés)\n"); return; }
+    Project p;
+    Document d;
+    std::string err;
+    CHECK(Project::load(text, p, d, err));
+    CHECK_EQ(err, std::string());
+    // 1. identique octet par octet
+    CHECK(p.saveXef(d) == text);
+    CHECK_EQ(p.sections().size(), (size_t)29);
+    CHECK_EQ((int)d.vars.size(), 669);
+    CHECK(p.find("FBSource", "DFB_ANTENNE") >= 0);
+    CHECK(p.find("DDTSource", "T_PARAM_ANT") >= 0);
+    CHECK(!p.modules().empty());
+    CHECK_EQ(p.modules()[0].partNumber, std::string("BMXP342020"));
+    int sfc = secIndex(p, "S05_SEQ_REPRISE");
+    CHECK(sfc >= 0 && p.segs[sfc].lang == Lang::SFC);
+    CHECK(p.segs[sfc].code.size() >= 4);
+    CHECK(p.segs[secIndex(p, "S04_GENERAL")].lang == Lang::LD);
+    // 2. code ST modifié
+    int s3 = secIndex(p, "S03_TRAMES");
+    std::string code = p.segs[s3].code[0].text + "(* ajout < test & > *)\n";
+    p.setCode(s3, 0, code);
+    std::string out = p.saveXef(d);
+    CHECK(out.find("(* ajout &lt; test &amp; &gt; *)") != std::string::npos);
+    {
+        Project q; Document e;
+        CHECK(Project::load(out, q, e, err));
+        CHECK_EQ(q.segs[secIndex(q, "S03_TRAMES")].code[0].text, code);
+        CHECK(q.saveXef(e) == out);
+        // seule la section S03_TRAMES a changé
+        size_t diffs = 0;
+        for (size_t i = 0; i < p.segs.size(); ++i) {
+            Project o; Document oe; Project::load(text, o, oe, err);
+            if (o.segs[i].raw != q.segs[i].raw) ++diffs;
+            break;
+        }
+        CHECK_EQ(diffs, (size_t)0);
+    }
+    // 3. nouvelle section ST après S04_GENERAL
+    int ns = p.addSection("S99_TEST", Lang::ST, "MAST", secIndex(p, "S04_GENERAL"));
+    CHECK(ns >= 0);
+    CHECK_EQ(p.segs[secIndex(p, "S99_TEST")].order, 11);
+    CHECK_EQ(p.segs[secIndex(p, "S04_CMD_IHM")].order, 12);
+    CHECK_EQ(p.segs[secIndex(p, "S10_IHM_FIN")].order, 30);
+    out = p.saveXef(d);
+    CHECK(out.find("<sectionDesc name=\"S99_TEST\" SectionOrder=\"11\"></sectionDesc>") != std::string::npos);
+    CHECK(out.find("<sectionDesc name=\"S10_IHM_FIN\" SectionOrder=\"30\"></sectionDesc>") != std::string::npos);
+    CHECK(out.find("<identProgram name=\"S10_IHM_FIN\" type=\"section\" task=\"MAST\" SectionOrder=\"30\">") != std::string::npos);
+    {
+        Project q; Document e;
+        CHECK(Project::load(out, q, e, err));
+        CHECK_EQ(q.sections().size(), (size_t)30);
+        CHECK_EQ(sectionList(q), sectionList(p));
+        CHECK(q.saveXef(e) == out);
+    }
+    // 4. dupliquer une section LD, renommer, déplacer, supprimer
+    int dup = p.duplicateSection(secIndex(p, "S04_GENERAL"), "S04_GENERAL_B", err);
+    CHECK(dup >= 0);
+    CHECK_EQ(p.segs[secIndex(p, "S04_GENERAL_B")].order, 11);
+    CHECK_EQ(p.segs[secIndex(p, "S99_TEST")].order, 12);
+    CHECK(p.duplicateSection(secIndex(p, "S05_SEQ_REPRISE"), "S05_COPIE", err) < 0);
+    CHECK(p.duplicateSection(secIndex(p, "S04_GENERAL"), "S03_TRAMES", err) < 0);
+    CHECK(p.renameSection(secIndex(p, "S99_TEST"), "S99_ESSAI", err));
+    CHECK(!p.renameSection(secIndex(p, "S99_ESSAI"), "9ABC", err));
+    p.moveSection(secIndex(p, "S99_ESSAI"), -1);
+    CHECK_EQ(p.segs[secIndex(p, "S99_ESSAI")].order, 11);
+    CHECK_EQ(p.segs[secIndex(p, "S04_GENERAL_B")].order, 12);
+    p.deleteSegment(secIndex(p, "S04_GENERAL_B"));
+    p.deleteSegment(secIndex(p, "S99_ESSAI"));
+    CHECK_EQ(p.segs[secIndex(p, "S10_IHM_FIN")].order, 29);
+    p.deleteSegment(secIndex(p, "INIT"));
+    out = p.saveXef(d);
+    CHECK(out.find("<sectionDesc name=\"INIT\"") == std::string::npos);
+    CHECK(out.find("<sectionDesc name=\"S00_INIT\" SectionOrder=\"2\"></sectionDesc>") != std::string::npos);
+    {
+        Project q; Document e;
+        CHECK(Project::load(out, q, e, err));
+        CHECK_EQ(q.sections().size(), (size_t)28);
+    }
+    // 5. DDT et DFB
+    int dd = p.addDdt("T_ESSAI");
+    CHECK(dd >= 0);
+    dd = p.find("DDTSource", "T_ESSAI");
+    p.segs[dd].fields.push_back(PField{"MESURE", "REAL", "valeur mesurée", "", "", 0, true});
+    p.touchFields(dd);
+    int df = p.addDfb("DFB_ESSAI");
+    df = p.find("FBSource", "DFB_ESSAI");
+    p.segs[df].params[G_IN].push_back(PField{"I_DATA", "T_ESSAI", "entrée structurée", "", "", 0, true});
+    p.segs[df].params[G_PRIVATE].push_back(PField{"X_TEMP", "TON", "", "", "", 0, true});
+    p.segs[df].groupDirty[G_IN] = p.segs[df].groupDirty[G_PRIVATE] = true;
+    p.regen(p.segs[df]);
+    p.syncTypes(d);
+    CHECK(d.dfbs.count("DFB_ESSAI") == 1);
+    CHECK_EQ(d.dfbs["DFB_ESSAI"].inputs.size(), (size_t)2);
+    out = p.saveXef(d);
+    CHECK(out.find("<variables name=\"I_DATA\" typeName=\"T_ESSAI\">") != std::string::npos);
+    CHECK(out.find("<attribute name=\"PositionPin\" value=\"2\"></attribute>") != std::string::npos);
+    CHECK(out.find("<privateLocalVariables>") != std::string::npos);
+    // le DDT est écrit avant le DFB qui l'utilise
+    CHECK(out.find("DDTName=\"T_ESSAI\"") < out.find("nameOfFBType=\"DFB_ESSAI\""));
+    {
+        Project q; Document e;
+        CHECK(Project::load(out, q, e, err));
+        int qd = q.find("FBSource", "DFB_ESSAI");
+        CHECK(qd >= 0);
+        CHECK_EQ(q.segs[qd].params[G_IN].size(), (size_t)2);
+        CHECK_EQ(q.segs[qd].params[G_IN][1].pin, 2);
+        CHECK_EQ(q.segs[qd].params[G_IN][1].comment, std::string("entrée structurée"));
+        CHECK_EQ(q.segs[q.find("DDTSource", "T_ESSAI")].fields.size(), (size_t)2);
+        CHECK(q.saveXef(e) == out);
+    }
+    // renommer un DDT : les DFB qui l'utilisent suivent
+    CHECK(p.renameType(p.find("DDTSource", "T_ESSAI"), "T_ESSAI2", err));
+    CHECK_EQ(p.segs[p.find("FBSource", "DFB_ESSAI")].params[G_IN][1].type, std::string("T_ESSAI2"));
+    // 6. export / import d'un DFB avec ses dépendances
+    std::string xdb = p.exportType(p.find("FBSource", "DFB_ANTENNE"));
+    CHECK(xdb.find("<FBExchangeFile>") != std::string::npos);
+    CHECK(xdb.find("nameOfFBType=\"DFB_VIM\"") != std::string::npos);
+    CHECK(xdb.find("DDTName=\"T_PARAM_ANT\"") != std::string::npos);
+    CHECK(xdb.find("nameOfFBType=\"DFB_VIM\"") < xdb.find("nameOfFBType=\"DFB_ANTENNE\""));
+    {
+        Project q; Document e;
+        CHECK(Project::load(text, q, e, err));
+        q.deleteSegment(q.find("FBSource", "DFB_VIM"));
+        std::vector<std::string> added;
+        int n = q.importTypes(xdb, false, added, err);
+        CHECK(n == 1);   // DFB_VIM ajouté, les autres déjà présents
+        CHECK(q.find("FBSource", "DFB_VIM") >= 0);
+        n = q.importTypes(xdb, true, added, err);
+        CHECK(n >= 3);
+    }
+    // 7. ZEF : archive ZIP
+    {
+        mz_zip_archive z;
+        std::memset(&z, 0, sizeof z);
+        mz_zip_writer_init_heap(&z, 0, 0);
+        mz_zip_writer_add_mem(&z, "Station.xef", text.data(), text.size(), MZ_DEFAULT_COMPRESSION);
+        mz_zip_writer_add_mem(&z, "DTMs/autre.bin", "abc", 3, MZ_DEFAULT_COMPRESSION);
+        void* buf; size_t sz;
+        mz_zip_writer_finalize_heap_archive(&z, &buf, &sz);
+        std::string zef((const char*)buf, sz);
+        mz_zip_writer_end(&z);
+        Project q; Document e;
+        CHECK(Project::load(zef, q, e, err));
+        CHECK(q.zipped);
+        q.setCode(q.find("section", "INIT"), 0, "N_ANTENNE := 22;\n");
+        std::string saved;
+        CHECK(q.save(e, saved, err));
+        Project r; Document f;
+        CHECK(Project::load(saved, r, f, err));
+        CHECK_EQ(r.zip.size(), (size_t)2);
+        CHECK_EQ(r.zip[1].data, std::string("abc"));
+        CHECK_EQ(r.segs[r.find("section", "INIT")].code[0].text, std::string("N_ANTENNE := 22;\n"));
+    }
+    // 8. variables modifiées dans la grille
+    {
+        Project q; Document e;
+        CHECK(Project::load(text, q, e, err));
+        Sheet sh;
+        sh.load(e, "");
+        sh.set(sh.rows[0].key, 4, "commentaire modifié");
+        out = q.saveXef(sh.doc);
+        CHECK(out.find("<comment>commentaire modifié</comment>") != std::string::npos);
+        Project r; Document f;
+        CHECK(Project::load(out, r, f, err));
+        CHECK_EQ(f.vars[0].comment, std::string("commentaire modifié"));
+        CHECK_EQ((int)f.vars.size(), 669);
+    }
+}
+
 int main(int argc, char** argv) {
     std::string path = argc > 1 ? argv[1] : "tests/fixtures/variables.XSY";
     testRoundtripSmall();
@@ -727,6 +1050,9 @@ int main(int argc, char** argv) {
     testFindReplace();
     testValidation();
     testDuplicate();
+    testProject(argc > 2 ? argv[2] : "tests/fixtures/projet.XEF");
+    testLadder(argc > 2 ? argv[2] : "tests/fixtures/projet.XEF");
+    testSfc(argc > 2 ? argv[2] : "tests/fixtures/projet.XEF");
     std::printf("%d vérifications réussies, %d échec(s)\n", g_ok, g_fail);
     return g_fail ? 1 : 0;
 }

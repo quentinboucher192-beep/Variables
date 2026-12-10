@@ -1,6 +1,6 @@
 # XSY Studio
 
-Éditeur de fichiers **XSY** (variables exportées de **Schneider Control Expert**), en C++.
+Éditeur de fichiers **XSY** (variables exportées de **Schneider Control Expert**) et de projets **XEF / ZEF**, en C++.
 La liste des variables est une grande grille façon Excel, en arborescence dépliable à l'infini
 (tableaux, instances de DDT, instances de DFB), avec formules, étirement, copier-coller depuis
 Excel / Bloc-notes, recherche-remplacement et export fidèle du fichier.
@@ -135,6 +135,30 @@ Survol : variables de la case ; clic : aller à la variable. Les grandes plages 
   adresse copiable.
 - La **duplication de groupe** signale aussi les adresses qui chevauchent des variables existantes.
 
+## Onglet Projet (XEF / ZEF)
+
+Deux onglets : **Variables (XSY)** et **Projet (XEF / ZEF)**. Ouvrir un `.XEF` ou un `.ZEF`
+(Control Expert : *Fichier › Exporter le projet*) bascule sur l'onglet Projet. Chaque onglet garde son fichier.
+
+- **Arbre** : configuration matérielle (lecture), variables (même grille que l'onglet XSY), DDT, DFB,
+  sections par tâche dans l'ordre d'exécution, fonctions de bibliothèque utilisées.
+- **Sections** : créer en ST, LD ou SFC, dupliquer (ST, LD), renommer, supprimer, changer l'ordre (↑ ↓).
+  Éditeur ST coloré (survol d'une variable : type, adresse, commentaire). *Copier la sélection vers…* ajoute
+  des lignes de code à la fin d'une autre section, d'une action / transition SFC ou d'un DFB.
+- **Ladder** : éditeur graphique en grille — contacts NO / NF / P / N, bobines, S, R, liaisons horizontales et
+  verticales (branches en parallèle), gomme, insertion / suppression de lignes, propositions de variables.
+  Les blocs (TON, TP, DFB…) et commentaires existants sont conservés ; leurs paramètres se modifient.
+- **Grafcet** : séquences d'étapes — ajouter / renommer / supprimer une étape, étape initiale, actions
+  N / P1 / P0 / S / R, conditions de transition en ST, étape visée par le renvoi. Les Grafcet à divergences
+  s'affichent ; leur structure se modifie en XML.
+- **DDT** : champs (nom, type, valeur initiale, commentaire). **DFB** : entrées, sorties, entrées/sorties,
+  variables publiques et privées, code ST. Créer, renommer (les variables suivent), importer (`.XDD`, `.XDB`,
+  `.XEF`, `.ZEF`, `.XSY`), exporter (`.XDD`, ou `.XDB` avec les DDT nécessaires).
+- **Vue XML (expert)** pour tout élément ; annuler / rétablir sur toutes les opérations.
+- **Export** `.XEF` ou `.ZEF` selon l'extension ; ce qui n'est pas modifié est réécrit à l'octet près.
+
+Pas encore : FBD (ni affichage graphique ni création), unités de programme (M580), divergences SFC à la souris.
+
 ## Formules
 
 Une cellule qui commence par `=` contient une formule. Séparateur `;` (ou `,`), références `A14`,
@@ -228,7 +252,9 @@ Exemple à étirer vers le bas : `=CONCAT("DI_ANT"; TEXTE(N()+5; "00"); "_DEF_DI
 ## Compiler
 
 Le code est en C++17, interface [Dear ImGui](https://github.com/ocornut/imgui) 1.91.9 (incluse dans
-`third_party/`, licence MIT), polices IBM Plex intégrées (licence OFL, `resources/fonts/`).
+`third_party/`, licence MIT), [miniz](https://github.com/richgel999/miniz) 3.0.2 pour les ZEF (licence MIT),
+[ImGuiColorTextEdit](https://github.com/BalazsJako/ImGuiColorTextEdit) pour l'éditeur ST (licence MIT),
+polices IBM Plex intégrées (licence OFL, `resources/fonts/`).
 
 **Windows, Visual Studio 2019/2022** (CMake inclus dans Visual Studio) :
 
@@ -264,7 +290,7 @@ cmake --build build-linux --target xsy_tests && ./build-linux/xsy_tests tests/fi
 
 | Dossier | Contenu |
 |---|---|
-| `src/core/` | Sans interface : XML, types IEC, document XSY, formules, grille (étirement, presse-papier, recherche, contrôles, annuler) |
+| `src/core/` | Sans interface : XML, types IEC, document XSY, formules, grille (étirement, presse-papier, recherche, contrôles, annuler), projet XEF/ZEF (`project`), Ladder (`ladder`), Grafcet (`sfc`) |
 | `src/app/app.cpp` | Interface (accueil, grille, dialogues, aide) |
 | `src/app/main_win32.cpp` | Lanceur Windows (Direct3D 11, boîtes de dialogue Windows, glisser-déposer) |
 | `src/app/main_sdl.cpp` | Lanceur Linux |
