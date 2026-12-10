@@ -94,6 +94,15 @@ struct State {
          openAbout = false, openPathPrompt = false, openUnsaved = false, openGoto = false;
     bool showFind = false, findReplaceMode = false, findFocus = false;
     bool showHelp = false;
+    // carte mémoire
+    bool showMap = false;
+    int mapZone = -1;
+    int mapFreeLen = 10;
+    char mapFrom[32] = {0};
+    bool mapEven = false;
+    int mapFoundZone = -1;
+    long long mapFoundStart = 0, mapFoundLen = 0;
+    bool mapScrollFound = false;
     int helpSection = 0;
     char helpSearch[128] = {0};
     Pending pending = Pending::None;
@@ -826,6 +835,8 @@ void mainMenu() {
         if (menuItem("Déplier les variables (1 niveau)")) st.sheet.expandAll(true);
         if (menuItem("Tout replier")) st.sheet.expandAll(false);
         ImGui::Separator();
+        if (menuItem("Carte mémoire", "Ctrl+M", st.showMap)) st.showMap = !st.showMap;
+        ImGui::Separator();
         if (ImGui::BeginMenu("Colonnes")) {
             for (auto& c : st.sheet.columns) {
                 std::string lbl = columnLetters(c.id) + " · " + c.title;
@@ -846,6 +857,7 @@ void mainMenu() {
         if (menuItem("Formules disponibles")) { st.showHelp = true; st.helpSection = 2; }
         if (menuItem("Étirer et dupliquer")) { st.showHelp = true; st.helpSection = 3; }
         if (menuItem("Tableaux, DDT et DFB")) { st.showHelp = true; st.helpSection = 4; }
+        if (menuItem("Carte mémoire")) { st.showHelp = true; st.helpSection = 8; }
         ImGui::Separator();
         if (menuItem("À propos de XSY Studio")) st.openAbout = true;
         ImGui::EndMenu();
@@ -1161,6 +1173,8 @@ void editorToolbar() {
     if (btn("Rechercher (Ctrl+F)")) openFind(false);
     ImGui::SameLine();
     if (btn("Remplacer (Ctrl+H)")) openFind(true);
+    ImGui::SameLine(0, 16 * S);
+    if (btn("Carte mémoire")) st.showMap = !st.showMap;
 }
 
 void formulaBar() {
@@ -1693,7 +1707,7 @@ void dialogs() {
             if (!firstErr.empty()) { msg = "Formule invalide : " + firstErr; bg = C_RED; fg = C_WHITE; }
             else {
                 if (takenN) msg += std::to_string(takenN) + " nom(s) déjà pris (suffixe _2)";
-                if (takenA) msg += (msg.empty() ? "" : " · ") + std::to_string(takenA) + " adresse(s) déjà utilisée(s) : à vérifier";
+                if (takenA) msg += (msg.empty() ? "" : " · ") + std::to_string(takenA) + " adresse(s) chevauchent des variables existantes : à vérifier";
             }
             if (!msg.empty()) {
                 ImGui::SameLine(0, 16 * S);
@@ -1999,6 +2013,313 @@ void shortcutTable(const std::vector<std::pair<const char*, const char*>>& rows)
     }
 }
 
+// ------------------------------------------------------------------ carte mémoire
+
+struct MapCell { int words = 0; uint16_t bits = 0; bool conflict = false; };
+struct MapZoneData {
+    std::map<long long, MapCell> cells;   // unité (mot ou bit) -> état
+    int vars = 0;
+    long long usedUnits = 0;
+    int overlaps = 0;
+};
+struct MapCache {
+    uint64_t rev = ~0ull;
+    std::vector<MemSpan> spans;
+    std::vector<MemOverlap> overlaps;
+    MapZoneData zones[ZoneCount];
+};
+MapCache gMap;
+
+void rebuildMap() {
+    Sheet& sh = st.sheet;
+    if (gMap.rev == sh.revision) return;
+    gMap = MapCache();
+    gMap.rev = sh.revision;
+    gMap.spans = sh.memorySpans();
+    gMap.overlaps = sh.memoryOverlaps(gMap.spans);
+    const long long cap = 1 << 20;   // garde-fou : adresse absurde
+    for (auto& sp : gMap.spans) {
+        MapZoneData& z = gMap.zones[sp.zone];
+        z.vars++;
+        if (sp.zone == ZoneIO) continue;
+        if (memZoneIsWords(sp.zone)) {
+            if (sp.wordBit)
+                for (long long b = sp.start; b < sp.end() && b < sp.start + cap; ++b) z.cells[b / 16].bits |= (uint16_t)(1u << (b % 16));
+            else
+                for (long long w = sp.start / 16; w < (sp.end() + 15) / 16 && w < sp.start / 16 + cap; ++w) z.cells[w].words++;
+        } else
+            for (long long u = sp.start; u < sp.end() && u < sp.start + cap; ++u) z.cells[u].words++;
+    }
+    for (auto& o : gMap.overlaps) {
+        MapZoneData& z = gMap.zones[o.zone];
+        z.overlaps++;
+        if (o.zone == ZoneIO) continue;
+        long long a = memZoneIsWords(o.zone) ? o.start / 16 : o.start, b = memZoneIsWords(o.zone) ? (o.start + o.len - 1) / 16 : o.start + o.len - 1;
+        for (long long u = a; u <= b && u < a + cap; ++u) z.cells[u].conflict = true;
+    }
+    for (int i = 0; i < ZoneCount; ++i) gMap.zones[i].usedUnits = (long long)gMap.zones[i].cells.size();
+}
+
+std::string varLabel(uint64_t id) {
+    const Variable* v = st.sheet.doc.find(id);
+    return v ? v->name + "  " + v->type + "  " + v->address : "?";
+}
+
+void memoryMapWindow() {
+    if (!st.showMap) return;
+    rebuildMap();
+    {   // à droite, sous la barre d'outils : la colonne Nom de la grille reste visible
+        const ImGuiViewport* vp = ImGui::GetMainViewport();
+        float w = std::min(1000 * S, vp->Size.x * 0.66f), h = std::min(700 * S, vp->Size.y * 0.8f);
+        ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x - w - 12 * S, vp->Pos.y + 96 * S), ImGuiCond_FirstUseEver);
+    }
+    ImGui::PushStyleColor(ImGuiCol_Text, v4(C_WHITE));
+    bool vis = ImGui::Begin("Carte mémoire (Ctrl+M)###memmap", &st.showMap, ImGuiWindowFlags_NoCollapse);
+    ImGui::PopStyleColor();
+    if (!vis) { ImGui::End(); return; }
+    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) st.showMap = false;
+    Sheet& sh = st.sheet;
+
+    // zones présentes
+    std::vector<int> zones;
+    for (int z = 0; z < ZoneCount; ++z) if (gMap.zones[z].vars) zones.push_back(z);
+    if (zones.empty()) {
+        textDim("Aucune variable adressée en mémoire (%%M, %%MW, %%MD, %%MF, %%KW, %%S…) ni en entrée/sortie.");
+        ImGui::End();
+        return;
+    }
+    if (std::find(zones.begin(), zones.end(), st.mapZone) == zones.end())
+        st.mapZone = std::find(zones.begin(), zones.end(), (int)ZoneMW) != zones.end() ? (int)ZoneMW : zones.front();
+    for (int z : zones) {
+        const MapZoneData& d = gMap.zones[z];
+        std::string lbl = std::string(memZoneName(z)) + (z == ZoneMW ? " · %MD · %MF" : "") + "  (" + std::to_string(d.vars) + ")";
+        if (d.overlaps) lbl += " · " + std::to_string(d.overlaps) + " conflit(s)";
+        lbl += "##z" + std::to_string(z);
+        bool cur = z == st.mapZone;
+        if (cur) { ImGui::PushStyleColor(ImGuiCol_Button, v4(C_NAVY)); ImGui::PushStyleColor(ImGuiCol_Text, v4(C_WHITE)); }
+        if (btn(lbl.c_str())) st.mapZone = z;
+        if (cur) ImGui::PopStyleColor(2);
+        ImGui::SameLine();
+    }
+    ImGui::NewLine();
+    const int Z = st.mapZone;
+    const MapZoneData& zd = gMap.zones[Z];
+    const bool words = memZoneIsWords(Z);
+    const char* unitName = words ? "mot(s)" : "bit(s)";
+
+    // chevauchements de la zone
+    std::vector<const MemOverlap*> zov;
+    for (auto& o : gMap.overlaps) if (o.zone == Z) zov.push_back(&o);
+
+    if (Z == ZoneIO) {
+        textDim("Entrées / sorties : %d variable(s) sur des adresses topologiques. Seules les adresses identiques sont comparées.", zd.vars);
+    } else {
+        long long lo = zd.cells.empty() ? 0 : zd.cells.begin()->first, hi = zd.cells.empty() ? 0 : zd.cells.rbegin()->first;
+        auto ua = [&](long long u) { return words ? memAddress(Z, u * 16) : memAddress(Z, u); };
+        ImGui::Text("%d variable(s) · de %s à %s · %lld %s occupé(s)", zd.vars, ua(lo).c_str(), ua(hi).c_str(), zd.usedUnits, unitName);
+        // zone libre
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Chercher");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(110 * S);
+        ImGui::InputInt("##flen", &st.mapFreeLen);
+        st.mapFreeLen = std::clamp(st.mapFreeLen, 1, 100000);
+        ImGui::SameLine();
+        ImGui::Text("%s libres à partir de", unitName);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(120 * S);
+        ImGui::PushFont(fMono);
+        bool go = ImGui::InputTextWithHint("##ffrom", (std::string(memZoneName(Z)) + "0").c_str(), st.mapFrom, sizeof st.mapFrom, ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::PopFont();
+        if (words) { ImGui::SameLine(); ImGui::Checkbox("départ pair (DINT, REAL)", &st.mapEven); }
+        ImGui::SameLine();
+        if (btn("Chercher", true) || go) {
+            long long from = 0;
+            MemSpan f;
+            if (st.mapFrom[0] && sh.spanFor(st.mapFrom, "INT", f) && f.zone == Z) from = f.start;
+            long long len = words ? (long long)st.mapFreeLen * 16 : st.mapFreeLen;
+            long long align = words ? (st.mapEven ? 32 : 16) : 1;
+            st.mapFoundStart = sh.firstFree(gMap.spans, Z, len, from, align);
+            st.mapFoundLen = len;
+            st.mapFoundZone = Z;
+            st.mapScrollFound = true;
+        }
+        if (st.mapFoundZone == Z) {
+            std::string a = memAddress(Z, st.mapFoundStart), b = memAddress(Z, st.mapFoundStart + st.mapFoundLen - (words ? 16 : 1));
+            ImGui::SameLine(0, 14 * S);
+            ImGui::PushFont(fBold);
+            ImGui::Text("→ %s … %s", a.c_str(), b.c_str());
+            ImGui::PopFont();
+            ImGui::SameLine();
+            if (btn(("Copier " + a).c_str())) { ImGui::SetClipboardText(a.c_str()); toast(a + " copié dans le presse-papier."); }
+        }
+    }
+
+    if (!zov.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, v4(C_TEXT));
+        ImGui::PushStyleColor(ImGuiCol_Header, v4(C_AMBER));
+        bool open = ImGui::CollapsingHeader((std::to_string(zov.size()) + " chevauchement(s) — cliquer pour aller à la variable###ov").c_str(), ImGuiTreeNodeFlags_DefaultOpen);
+        ImGui::PopStyleColor(2);
+        if (open) {
+            ImGui::BeginChild("##ovl", ImVec2(0, std::min<float>(zov.size(), 6) * ImGui::GetTextLineHeightWithSpacing() + ImGui::GetStyle().WindowPadding.y * 2 + 4 * S), ImGuiChildFlags_Borders);
+            ImGui::PushFont(fMono);
+            for (size_t i = 0; i < zov.size(); ++i) {
+                const MemOverlap& o = *zov[i];
+                std::string where;
+                if (Z != ZoneIO) {
+                    bool bit = words && (o.start % 16 || o.len % 16);
+                    where = memAddress(Z, o.start, bit);
+                    if (o.len > (bit || !words ? 1 : 16)) where += "…" + memAddress(Z, o.start + o.len - (bit || !words ? 1 : 16), bit);
+                    where += " : ";
+                }
+                std::string line = where + varLabel(o.a) + "   /   " + varLabel(o.b) + "##o" + std::to_string(i);
+                if (ImGui::Selectable(line.c_str())) selectKey(RowKey{o.b, ""}, 2);
+            }
+            ImGui::PopFont();
+            ImGui::EndChild();
+        }
+    } else if (Z != ZoneIO) {
+        textDim("Aucun chevauchement dans cette zone. (Un mot et ses bits, %%MW10 et %%MW10.3, peuvent se superposer : ce n'est pas signalé.)");
+    } else {
+        textDim("Aucune adresse d'entrée/sortie utilisée deux fois.");
+    }
+    if (Z == ZoneIO) { ImGui::End(); return; }
+
+    // légende
+    float cs = 22 * S, gap = 2 * S;
+    auto legend = [&](ImU32 fill, ImU32 border, const char* t, bool dots = false) {
+        ImVec2 p = ImGui::GetCursorScreenPos() + ImVec2(0, 2 * S);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(p, p + ImVec2(cs * 0.8f, cs * 0.8f), fill);
+        dl->AddRect(p, p + ImVec2(cs * 0.8f, cs * 0.8f), border);
+        if (dots) for (int k = 0; k < 4; ++k) dl->AddRectFilled(p + ImVec2(2 * S + k * 3.2f * S, 6 * S), p + ImVec2(4 * S + k * 3.2f * S, 8 * S), C_STEEL);
+        ImGui::Dummy(ImVec2(cs * 0.8f, cs * 0.8f));
+        ImGui::SameLine();
+        ImGui::TextUnformatted(t);
+        ImGui::SameLine(0, 18 * S);
+    };
+    legend(C_FIELD, C_GRID, "libre");
+    legend(C_STEEL, C_DARK, "occupé");
+    if (words) legend(C_FIELD, C_GRID, "bits utilisés (%MWi.j)", true);
+    legend(C_AMBER, C_RED, "chevauchement");
+    legend(C_SEL, C_ACCENT, "zone libre trouvée");
+    ImGui::NewLine();
+
+    // lignes de 32 unités ; les grandes plages vides sont résumées sur une ligne
+    const long long perRow = 32;
+    struct MapLine { long long row; long long gapTo; };   // gapTo >= 0 : lignes row..gapTo vides
+    std::vector<MapLine> lines;
+    std::set<long long> rowsUsed;
+    for (auto& c : zd.cells) rowsUsed.insert(c.first / perRow);
+    long long fRow0 = -1, fRow1 = -1;
+    if (st.mapFoundZone == Z) {
+        long long u0 = words ? st.mapFoundStart / 16 : st.mapFoundStart, u1 = words ? (st.mapFoundStart + st.mapFoundLen - 1) / 16 : st.mapFoundStart + st.mapFoundLen - 1;
+        fRow0 = u0 / perRow; fRow1 = u1 / perRow;
+        for (long long r = fRow0; r <= fRow1 && r < fRow0 + 4096; ++r) rowsUsed.insert(r);
+    }
+    long long prev = -1;
+    for (long long r : rowsUsed) {
+        if (r - prev > 2) lines.push_back({prev + 1, r - 1});
+        else for (long long q = prev + 1; q < r; ++q) lines.push_back({q, -1});
+        lines.push_back({r, -1});
+        prev = r;
+    }
+    int foundLine = -1;
+    for (size_t i = 0; i < lines.size(); ++i) if (lines[i].gapTo < 0 && lines[i].row == fRow0) { foundLine = (int)i; break; }
+
+    ImGui::BeginChild("##grid", ImVec2(0, 0), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    float rowH = cs + gap * 2;
+    float labelW = 92 * S;
+    if (st.mapScrollFound && foundLine >= 0) {
+        ImGui::SetScrollY(std::max(0.0f, foundLine * rowH - ImGui::GetWindowHeight() * 0.3f));
+        st.mapScrollFound = false;
+    }
+    auto unitAddr = [&](long long u) { return words ? memAddress(Z, u * 16) : memAddress(Z, u); };
+    ImGuiListClipper clip;
+    clip.Begin((int)lines.size(), rowH);
+    long long hovered = -1;
+    while (clip.Step()) {
+        for (int i = clip.DisplayStart; i < clip.DisplayEnd; ++i) {
+            const MapLine& L = lines[i];
+            ImVec2 p = ImGui::GetCursorScreenPos();
+            ImGui::PushFont(fMono);
+            if (L.gapTo >= 0) {
+                long long a = L.row * perRow, b = (L.gapTo + 1) * perRow - 1;
+                std::string t = unitAddr(a) + " … " + unitAddr(b) + " : libres (" + std::to_string(b - a + 1) + " " + unitName + ")";
+                ImGui::PushStyleColor(ImGuiCol_Text, v4(C_DIM));
+                ImGui::SetCursorScreenPos(p + ImVec2(4 * S, gap + (cs - ImGui::GetTextLineHeight()) * 0.5f));
+                ImGui::TextUnformatted(t.c_str());
+                ImGui::PopStyleColor();
+                ImGui::PopFont();
+                ImGui::SetCursorScreenPos(p);
+                ImGui::Dummy(ImVec2(labelW + perRow * (cs + gap) + 4 * gap, rowH));
+                continue;
+            }
+            std::string lbl = unitAddr(L.row * perRow);
+            dl->AddText(p + ImVec2(4 * S, gap + (cs - ImGui::GetTextLineHeight()) * 0.5f), C_TEXT, lbl.c_str());
+            ImGui::PopFont();
+            for (long long k = 0; k < perRow; ++k) {
+                long long u = L.row * perRow + k;
+                float x = p.x + labelW + k * (cs + gap) + (k / 8) * gap * 3;
+                ImVec2 a(x, p.y + gap), b(x + cs, p.y + gap + cs);
+                auto it = zd.cells.find(u);
+                const MapCell* c = it == zd.cells.end() ? nullptr : &it->second;
+                bool found = false;
+                if (st.mapFoundZone == Z) {
+                    long long ub = words ? u * 16 : u, ue = words ? ub + 16 : ub + 1;
+                    found = ub < st.mapFoundStart + st.mapFoundLen && ue > st.mapFoundStart;
+                }
+                ImU32 fill = C_FIELD, border = C_GRID;
+                if (c && c->conflict) { fill = C_AMBER; border = C_RED; }
+                else if (c && c->words) { fill = C_STEEL; border = C_DARK; }
+                else if (found) { fill = C_SEL; border = C_ACCENT; }
+                dl->AddRectFilled(a, b, fill);
+                dl->AddRect(a, b, border);
+                if (c && c->bits) {   // 16 bits en 4×4
+                    float d = (cs - 4 * S) / 4;
+                    for (int bi = 0; bi < 16; ++bi)
+                        if (c->bits & (1u << bi)) {
+                            ImVec2 q = a + ImVec2(2 * S + (bi % 4) * d, 2 * S + (bi / 4) * d);
+                            dl->AddRectFilled(q + ImVec2(0.5f, 0.5f), q + ImVec2(d - 0.5f, d - 0.5f), c->words ? C_LIGHT : C_STEEL);
+                        }
+                }
+                if (ImGui::IsMouseHoveringRect(a, b) && ImGui::IsWindowHovered()) {
+                    hovered = u;
+                    dl->AddRect(a - ImVec2(1, 1), b + ImVec2(1, 1), C_TEXT, 0, 0, 2.0f);
+                }
+            }
+            ImGui::SetCursorScreenPos(p);
+            ImGui::Dummy(ImVec2(labelW + perRow * (cs + gap) + 4 * gap * 3, rowH));
+        }
+    }
+    clip.End();
+    if (hovered >= 0) {
+        long long ub = words ? hovered * 16 : hovered, ue = words ? ub + 16 : ub + 1;
+        std::vector<const MemSpan*> on;
+        for (auto& sp : gMap.spans) if (sp.zone == Z && sp.start < ue && sp.end() > ub) on.push_back(&sp);
+        ImGui::BeginTooltip();
+        ImGui::PushFont(fBold);
+        ImGui::TextUnformatted(unitAddr(hovered).c_str());
+        ImGui::PopFont();
+        if (on.empty()) textDim("libre");
+        ImGui::PushFont(fMono);
+        for (size_t i = 0; i < on.size() && i < 12; ++i) ImGui::TextUnformatted(varLabel(on[i]->var).c_str());
+        if (on.size() > 12) ImGui::Text("… et %d autre(s)", (int)on.size() - 12);
+        ImGui::PopFont();
+        if (!on.empty()) textDim("clic : aller à la variable");
+        ImGui::EndTooltip();
+        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !on.empty()) {
+            const MemSpan* best = on.front();
+            for (auto* s2 : on) if (!s2->wordBit) { best = s2; break; }
+            selectKey(RowKey{best->var, ""}, 2);
+        }
+    }
+    ImGui::EndChild();
+    ImGui::End();
+}
+
 void helpWindow() {
     if (!st.showHelp) return;
     ImGui::SetNextWindowSize(ImVec2(920 * S, 600 * S), ImGuiCond_FirstUseEver);
@@ -2008,12 +2329,12 @@ void helpWindow() {
     ImGui::PopStyleColor();
     if (!vis) { ImGui::End(); return; }
     if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) st.showHelp = false;
-    const char* sections[] = {"Démarrage rapide", "Raccourcis clavier", "Formules", "Étirer et dupliquer", "Tableaux, DDT et DFB", "Presse-papier et Excel", "Rechercher / remplacer", "Exporter le XSY"};
+    const char* sections[] = {"Démarrage rapide", "Raccourcis clavier", "Formules", "Étirer et dupliquer", "Tableaux, DDT et DFB", "Presse-papier et Excel", "Rechercher / remplacer", "Exporter le XSY", "Carte mémoire"};
     ImGui::BeginChild("##hnav", ImVec2(210 * S, 0), ImGuiChildFlags_Borders);
     ImGui::SetNextItemWidth(-1);
     ImGui::InputTextWithHint("##hs", "Rechercher une formule…", st.helpSearch, sizeof st.helpSearch);
     if (st.helpSearch[0]) st.helpSection = 2;
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < IM_ARRAYSIZE(sections); ++i) {
         bool sel = st.helpSection == i;
         if (sel) ImGui::PushStyleColor(ImGuiCol_Text, v4(C_WHITE));
         if (ImGui::Selectable(sections[i], sel)) st.helpSection = i;
@@ -2042,7 +2363,7 @@ void helpWindow() {
                            {"Échap", "Annuler la saisie"}, {"Suppr", "Effacer les cellules sélectionnées"}, {"Ctrl+C / Ctrl+X / Ctrl+V", "Copier / couper / coller (compatible Excel, Bloc-notes)"},
                            {"Ctrl+Maj+V", "Coller les valeurs seules"}, {"Ctrl+Alt+V", "Coller comme nouvelles variables (choix des colonnes)"},
                            {"Ctrl+D / Ctrl+Maj+D", "Dupliquer la sélection / dupliquer le groupe × N"}, {"Ctrl+B", "Remplir vers le bas"}, {"Ctrl++ / Ctrl+-", "Insérer / supprimer une ligne"},
-                           {"Ctrl+A", "Tout sélectionner"}, {"Ctrl+F / Ctrl+H", "Rechercher / remplacer"}, {"F1", "Cette aide"},
+                           {"Ctrl+A", "Tout sélectionner"}, {"Ctrl+F / Ctrl+H", "Rechercher / remplacer"}, {"Ctrl+M", "Carte mémoire"}, {"F1", "Cette aide"},
                            {"Clic droit (cellule)", "Menu : insérer, dupliquer, taille du tableau, attributs…"}, {"Clic droit (en-tête)", "Afficher / masquer les colonnes"}});
             break;
         case 2: {
@@ -2110,6 +2431,13 @@ void helpWindow() {
             helpText("S'il reste des erreurs (rouge), l'export se fait quand même mais un message vous prévient : Control Expert refusera probablement ces lignes.");
             helpText("À vérifier lors du premier import d'un fichier qui contient des valeurs initiales ajoutées par XSY Studio : l'ordre des balises variableInit / instanceElementDesc suit la DTD 41 telle que nous la connaissons.");
             break;
+        case 8:
+            helpText("Affichage › Carte mémoire (Ctrl+M) montre où chaque variable adressée est rangée, zone par zone : %M (bits), %MW avec %MD et %MF (qui occupent 2 mots à partir du même numéro), %KW, %S / %SW, et les entrées/sorties topologiques.");
+            helpText("Chaque case est un mot (ou un bit pour %M) : gris clair = libre, bleu = occupé, petits carrés = bits %MWi.j utilisés, ambre = chevauchement. Survolez une case pour voir les variables, cliquez pour aller à la variable dans la grille. Les grandes plages vides sont résumées sur une ligne.");
+            helpText("Taille occupée : INT 1 mot, DINT/REAL/TIME 2, LREAL/DT 4, STRING[n] (n+1)/2, tableaux = nombre d'éléments × taille, DDT = somme des champs (BOOL/BYTE sur 1 octet, champs de 2 octets ou plus alignés sur un mot). Sur M580 l'alignement des DDT peut être plus large : leur taille est alors un minimum.");
+            helpText("Un chevauchement (ex. un DINT en %MW100 et un INT en %MW101, ou un EBOOL dans un tableau de %M) est signalé en ambre dans la colonne Adresse et listé en haut de la carte. Un mot et ses bits (%MW10 et %MW10.3) ne sont pas signalés : c'est un usage courant. Pour les entrées/sorties, seules les adresses identiques sont comparées.");
+            helpText("« Chercher N mots libres à partir de… » donne la première plage libre assez grande (départ pair en option pour les DINT et REAL), la surligne et permet de copier son adresse. La duplication d'un groupe signale aussi les adresses qui chevauchent des variables existantes.");
+            break;
     }
     ImGui::EndChild();
     ImGui::End();
@@ -2128,6 +2456,7 @@ void globalShortcuts() {
     if (ImGui::IsKeyPressed(ImGuiKey_S, false)) chooseAndExport();
     if (ImGui::IsKeyPressed(ImGuiKey_F, false)) openFind(false);
     if (ImGui::IsKeyPressed(ImGuiKey_H, false)) openFind(true);
+    if (ImGui::IsKeyPressed(ImGuiKey_M, false)) st.showMap = !st.showMap;
     if (!textActive && !st.editing) {
         if (ImGui::IsKeyPressed(ImGuiKey_Z, true)) cmdUndo();
         if (ImGui::IsKeyPressed(ImGuiKey_Y, true)) cmdRedo();
@@ -2168,6 +2497,7 @@ void frame() {
     else homeScreen();
     dialogs();
     if (st.hasSheet) findWindow();
+    if (st.hasSheet) memoryMapWindow();
     helpWindow();
 }
 

@@ -58,6 +58,7 @@ Aide complète dans l'application : **F1** (raccourcis, formules avec exemples, 
 | Ctrl+C / Ctrl+X / Ctrl+V | Copier / couper / coller |
 | Ctrl+Maj+V | Coller les valeurs seules |
 | Ctrl+Alt+V | Coller comme nouvelles variables |
+| Ctrl+M | Carte mémoire |
 | Ctrl+D / Ctrl+Maj+D | Dupliquer la sélection (bloc, numéros continués) / dupliquer le groupe × N |
 | Ctrl+B | Remplir vers le bas |
 | Ctrl++ / Ctrl+- (pavé numérique) | Insérer / supprimer une ligne |
@@ -88,6 +89,23 @@ Adresses : **À la suite** continue chaque zone selon la taille du type (`%MW10.
 voie en `%MW20` : `=20+ENT(R*2/16)` et `=MOD(R*2;16)`. L'aperçu signale en ambre les noms déjà pris
 (suffixe `_2`) et les adresses déjà utilisées, en rouge les formules invalides. **Ctrl+D** fait une copie du
 bloc juste en dessous avec les règles par défaut (E1, E2 → E3, E4) ; Ctrl+Z annule.
+
+## Carte mémoire et chevauchements
+
+**Affichage › Carte mémoire** (Ctrl+M, ou le bouton de la barre d'outils) montre l'occupation de chaque zone :
+`%M` (bits), `%MW` avec `%MD`/`%MF` (2 mots à partir du même numéro), `%KW`, `%S`/`%SW`, et les E/S topologiques.
+Une case = un mot (un bit pour `%M`) : libre, occupé, bits `%MWi.j` utilisés, **chevauchement** (ambre).
+Survol : variables de la case ; clic : aller à la variable. Les grandes plages vides sont résumées.
+
+- **Tailles** : INT 1 mot, DINT/REAL/TIME 2, LREAL/DT 4, `STRING[n]` (n+1)/2, tableaux = éléments × taille,
+  DDT = champs (BOOL/BYTE sur 1 octet, champs ≥ 2 octets alignés sur un mot). Sur M580, l'alignement des DDT peut
+  être plus large : la taille calculée est alors un minimum.
+- **Chevauchements** (ex. DINT en `%MW100` + INT en `%MW101`, EBOOL dans un tableau de `%M`, même voie d'E/S deux fois) :
+  avertissement ambre dans la colonne Adresse, liste cliquable en haut de la carte. Un mot et ses bits
+  (`%MW10` et `%MW10.3`) ne sont pas signalés.
+- **Chercher N mots libres à partir de…** : première plage libre assez grande (départ pair en option), surlignée,
+  adresse copiable.
+- La **duplication de groupe** signale aussi les adresses qui chevauchent des variables existantes.
 
 ## Formules
 

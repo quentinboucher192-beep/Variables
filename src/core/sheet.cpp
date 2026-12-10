@@ -868,22 +868,175 @@ static std::string applyPartRules(const std::string& text, const std::vector<Par
 
 long Sheet::storageUnits(const std::string& type, bool bits) const {
     TypeInfo t = parseType(type);
-    if (t.kind == TypeInfo::Array) return std::max<long>(1, t.count()) * storageUnits(t.elemType, bits);
-    if (bits) return 1;
+    if (bits) return t.kind == TypeInfo::Array ? std::max<long>(1, t.count()) : 1;
+    return std::max<long>(1, (storageBytes(type) + 1) / 2);
+}
+
+// Taille en octets. Les champs de 2 octets ou plus d'un DDT commencent sur un octet pair (alignement 16 bits) ;
+// sur M580 l'alignement peut être plus large : la taille d'un DDT est alors une estimation basse.
+long Sheet::storageBytes(const std::string& type) const {
+    TypeInfo t = parseType(type);
+    if (t.kind == TypeInfo::Array) {
+        long e = storageBytes(t.elemType);
+        if (e > 1 && e % 2) ++e;
+        return std::max<long>(1, t.count()) * e;
+    }
     if (t.kind == TypeInfo::Elementary) {
         std::string u = toUpper(t.name);
-        if (u == "DINT" || u == "UDINT" || u == "DWORD" || u == "REAL" || u == "TIME" || u == "DATE" || u == "TOD" || u == "TIME_OF_DAY") return 2;
-        if (u == "DT" || u == "DATE_AND_TIME" || u == "LREAL" || u == "LINT" || u == "ULINT" || u == "LWORD") return 4;
-        if (u.rfind("STRING", 0) == 0) return ((t.stringLen > 0 ? t.stringLen : 16) + 1) / 2;
-        return 1;
+        if (u == "BOOL" || u == "EBOOL" || u == "BYTE" || u == "SINT" || u == "USINT") return 1;
+        if (u == "DINT" || u == "UDINT" || u == "DWORD" || u == "REAL" || u == "TIME" || u == "DATE" || u == "TOD" || u == "TIME_OF_DAY") return 4;
+        if (u == "DT" || u == "DATE_AND_TIME" || u == "LREAL" || u == "LINT" || u == "ULINT" || u == "LWORD") return 8;
+        if (u.rfind("STRING", 0) == 0) return (t.stringLen > 0 ? t.stringLen : 16) + 1;
+        return 2;
     }
     auto it = doc.ddts.find(toUpper(t.name));
     if (it != doc.ddts.end()) {
-        long w = 0;
-        for (auto& f : it->second.fields) w += storageUnits(f.type, false);
-        return std::max<long>(1, w);
+        long off = 0;
+        for (auto& f : it->second.fields) {
+            long b = storageBytes(f.type);
+            if (b >= 2 && off % 2) ++off;
+            off += b;
+        }
+        return std::max<long>(2, off + off % 2);
     }
-    return 1;
+    return 2;
+}
+
+// ------------------------------------------------------------------ carte mémoire
+
+const char* memZoneName(int z) {
+    static const char* n[] = {"%M", "%MW", "%KW", "%S", "%SW", "E/S"};
+    return z >= 0 && z < ZoneCount ? n[z] : "?";
+}
+
+bool memZoneIsWords(int z) { return z == ZoneMW || z == ZoneKW || z == ZoneSW; }
+
+std::string memAddress(int z, long long bit, bool asBit) {
+    if (memZoneIsWords(z)) {
+        std::string a = memZoneName(z) + std::to_string(bit / 16);
+        return asBit ? a + "." + std::to_string(bit % 16) : a;
+    }
+    return memZoneName(z) + std::to_string(bit);
+}
+
+bool Sheet::spanFor(const std::string& address, const std::string& type, MemSpan& out) const {
+    static const std::regex wordBit("^%([MKS])W(\\d+)\\.(\\d+)$", std::regex::icase);
+    static const std::regex mem("^%([MKS])([WDF]?)(\\d+)$", std::regex::icase);
+    static const std::regex topo("^%(I|Q)(W|D|F|B|X)?[0-9]+(\\.[0-9]+)*(\\.ERR)?$", std::regex::icase);
+    std::string a = trim(address);
+    if (a.empty()) return false;
+    auto zoneOf = [](char c, bool words) {
+        c = (char)std::toupper((unsigned char)c);
+        if (c == 'M') return words ? ZoneMW : ZoneM;
+        if (c == 'K') return ZoneKW;   // %K seul n'existe pas : rangé avec les mots constants
+        return words ? ZoneSW : ZoneS;
+    };
+    std::smatch m;
+    try {
+        if (std::regex_match(a, m, wordBit)) {
+            long long b = std::stoll(m[3].str());
+            if (b > 15) return false;
+            out.zone = zoneOf(m[1].str()[0], true);
+            out.start = std::stoll(m[2].str()) * 16 + b;
+            out.len = storageUnits(type, true);
+            out.wordBit = true;
+        } else if (std::regex_match(a, m, mem)) {
+            std::string w = toUpper(m[2].str());
+            long long i = std::stoll(m[3].str());
+            if (w.empty() && toUpper(m[1].str()) != "K") {   // %M, %S : un bit par élément
+                out.zone = zoneOf(m[1].str()[0], false);
+                out.start = i;
+                out.len = storageUnits(type, true);
+            } else {
+                out.zone = zoneOf(m[1].str()[0], true);
+                long words = storageUnits(type, false);
+                if (w == "D" || w == "F") words = std::max<long>(2, words);
+                out.start = i * 16;
+                out.len = (long long)words * 16;
+            }
+            out.wordBit = false;
+        } else if (std::regex_match(a, topo)) {
+            out.zone = ZoneIO;
+            out.start = 0;
+            out.len = 1;
+            out.wordBit = false;
+            out.address = toUpper(a);
+        } else
+            return false;
+    } catch (...) {
+        return false;   // nombre trop grand
+    }
+    return true;
+}
+
+std::vector<MemSpan> Sheet::memorySpans() const {
+    std::vector<MemSpan> out;
+    for (auto& v : doc.vars) {
+        if (v.type == "#ELEMENT" || v.address.empty()) continue;
+        MemSpan sp;
+        if (!spanFor(v.address, v.type, sp)) continue;
+        sp.var = v.id;
+        out.push_back(sp);
+    }
+    return out;
+}
+
+static bool spansConflict(const MemSpan& x, const MemSpan& y) {
+    if (x.zone != y.zone) return false;
+    if (x.zone == ZoneIO) return x.address == y.address;
+    if (x.wordBit != y.wordBit) return false;   // un mot et ses bits (%MW10 et %MW10.3) : alias voulu
+    return x.start < y.end() && y.start < x.end();
+}
+
+std::vector<MemOverlap> Sheet::memoryOverlaps(const std::vector<MemSpan>& spans) const {
+    std::vector<MemOverlap> out;
+    std::vector<size_t> idx(spans.size());
+    for (size_t i = 0; i < idx.size(); ++i) idx[i] = i;
+    std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b) {
+        const MemSpan &x = spans[a], &y = spans[b];
+        if (x.zone != y.zone) return x.zone < y.zone;
+        if (x.zone == ZoneIO && x.address != y.address) return x.address < y.address;
+        return x.start < y.start;
+    });
+    std::vector<size_t> active;   // même zone, encore ouvertes
+    int zone = -1;
+    for (size_t i : idx) {
+        const MemSpan& s = spans[i];
+        if (s.zone != zone) { active.clear(); zone = s.zone; }
+        if (s.zone == ZoneIO) {
+            if (!active.empty() && spans[active.back()].address != s.address) active.clear();
+        } else {
+            active.erase(std::remove_if(active.begin(), active.end(), [&](size_t a) { return spans[a].end() <= s.start; }), active.end());
+        }
+        for (size_t a : active)
+            if (spansConflict(spans[a], s)) {
+                MemOverlap o;
+                o.a = spans[a].var;
+                o.b = s.var;
+                o.zone = s.zone;
+                o.start = std::max(spans[a].start, s.start);
+                o.len = std::min(spans[a].end(), s.end()) - o.start;
+                out.push_back(o);
+            }
+        active.push_back(i);
+    }
+    return out;
+}
+
+long long Sheet::firstFree(const std::vector<MemSpan>& spans, int zone, long long lenBits, long long from, long long align) const {
+    if (align < 1) align = 1;
+    if (lenBits < 1) lenBits = 1;
+    std::vector<std::pair<long long, long long>> used;
+    for (auto& s : spans) if (s.zone == zone) used.push_back({s.start, s.end()});
+    std::sort(used.begin(), used.end());
+    long long pos = std::max<long long>(0, from);
+    pos = (pos + align - 1) / align * align;
+    for (auto& u : used) {
+        if (u.second <= pos) continue;
+        if (u.first >= pos + lenBits) break;     // le trou avant u suffit
+        pos = (u.second + align - 1) / align * align;
+    }
+    return pos;
 }
 
 // zone d'une adresse : clé de famille, et si elle se compte en bits
@@ -974,6 +1127,32 @@ GroupDupOptions Sheet::groupDefaults(const std::vector<uint64_t>& ids) const {
     return o;
 }
 
+namespace {
+// Occupation mémoire : intervalles fusionnés par zone (mots entiers et bits de mots séparés, l'un peut recouvrir l'autre).
+struct MemOccupancy {
+    std::map<std::pair<int, bool>, std::map<long long, long long>> iv;
+    std::set<std::string> io;
+    bool overlaps(const MemSpan& s) const {
+        if (s.zone == ZoneIO) return io.count(s.address) > 0;
+        auto z = iv.find({s.zone, s.wordBit});
+        if (z == iv.end()) return false;
+        auto it = z->second.lower_bound(s.end());   // 1er intervalle qui commence après la fin
+        if (it == z->second.begin()) return false;
+        --it;
+        return it->second > s.start;
+    }
+    void add(const MemSpan& s) {
+        if (s.zone == ZoneIO) { io.insert(s.address); return; }
+        auto& m = iv[{s.zone, s.wordBit}];
+        long long a = s.start, b = s.end();
+        auto it = m.lower_bound(a);
+        if (it != m.begin()) { auto p = std::prev(it); if (p->second >= a) { a = p->first; b = std::max(b, p->second); it = p; } }
+        while (it != m.end() && it->first <= b) { b = std::max(b, it->second); it = m.erase(it); }
+        m[a] = b;
+    }
+};
+}
+
 std::vector<GroupDupRow> Sheet::groupPreview(const std::vector<uint64_t>& ids, const GroupDupOptions& o) const {
     std::vector<GroupDupRow> out;
     auto g = groupVars(doc, ids);
@@ -1007,8 +1186,10 @@ std::vector<GroupDupRow> Sheet::groupPreview(const std::vector<uint64_t>& ids, c
         std::string fam = addressFamily(v->address, bits);
         cursors[fam] = {v->address, storageUnits(v->type, bits)};
     }
-    std::set<std::string> names, addrs;
-    for (auto& v : doc.vars) { names.insert(toUpper(v.name)); if (!v.address.empty()) addrs.insert(toUpper(v.address)); }
+    std::set<std::string> names;
+    for (auto& v : doc.vars) names.insert(toUpper(v.name));
+    MemOccupancy occ;
+    for (auto& sp : memorySpans()) occ.add(sp);
 
     for (long long K = 1; K <= o.copies; ++K) {
         for (long long I = 0; I < M; ++I) {
@@ -1046,7 +1227,8 @@ std::vector<GroupDupRow> Sheet::groupPreview(const std::vector<uint64_t>& ids, c
             }
             r.error = err;
             r.nameTaken = !names.insert(toUpper(r.name)).second;
-            if (!r.address.empty()) r.addressTaken = !addrs.insert(toUpper(r.address)).second;
+            MemSpan sp;
+            if (spanFor(r.address, r.type, sp)) { r.addressTaken = occ.overlaps(sp); occ.add(sp); }
             out.push_back(r);
         }
     }
@@ -1482,6 +1664,7 @@ int Sheet::replaceAll(const std::string& what, const std::string& with, const Fi
 // ------------------------------------------------------------------ validation
 
 void Sheet::validate() {
+    ++revision;
     issues.clear();
     issueAt.clear();
     static const std::regex nameRe("^[A-Za-z_][A-Za-z0-9_]*$");
@@ -1517,6 +1700,36 @@ void Sheet::validate() {
         }
         for (auto& e : v.elemComments)
             if (doc.typeAt(v, e.first).empty()) add(RowKey{v.id, e.first}, COL_COMMENT, Severity::Warning, "élément inexistant (tableau réduit ?) : " + e.first);
+    }
+    // adresses qui se chevauchent (un mot et ses bits %MW10 / %MW10.3 ne sont pas signalés)
+    {
+        auto spans = memorySpans();
+        std::map<uint64_t, std::pair<uint64_t, int>> partner;   // variable -> (1re autre variable, nombre de chevauchements)
+        std::map<uint64_t, MemOverlap> first;
+        for (auto& o : memoryOverlaps(spans)) {
+            for (int side = 0; side < 2; ++side) {
+                uint64_t me = side ? o.b : o.a, other = side ? o.a : o.b;
+                auto& p = partner[me];
+                if (p.second++ == 0) { p.first = other; first[me] = o; }
+            }
+        }
+        for (auto& [id, p] : partner) {
+            const Variable* v = doc.find(id);
+            const Variable* w = doc.find(p.first);
+            if (!v || !w) continue;
+            const MemOverlap& o = first[id];
+            std::string where;
+            if (o.zone != ZoneIO) {
+                bool bit = memZoneIsWords(o.zone) && (o.start % 16 || o.len % 16);
+                where = memAddress(o.zone, o.start, bit);
+                long long last = o.start + o.len - 1;
+                if (o.len > (bit ? 1 : (memZoneIsWords(o.zone) ? 16 : 1))) where += "…" + memAddress(o.zone, last, bit);
+                where = " (" + where + ")";
+            }
+            std::string m = (o.zone == ZoneIO ? "adresse déjà utilisée par " : "chevauche ") + w->name + where;
+            if (p.second > 1) m += " et " + std::to_string(p.second - 1) + " autre(s)";
+            add(RowKey{id, ""}, COL_ADDR, Severity::Warning, m + " — voir Affichage › Carte mémoire");
+        }
     }
     for (auto& [key, e] : extras) {
         if (e.formula.empty() || e.cache.empty() || e.cache[0] != '#') continue;

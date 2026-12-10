@@ -28,6 +28,7 @@ static int g_fail = 0, g_ok = 0;
 static std::string toStr(const std::string& s) { return s; }
 static std::string toStr(const char* s) { return s; }
 static std::string toStr(long v) { return std::to_string(v); }
+static std::string toStr(long long v) { return std::to_string(v); }
 static std::string toStr(int v) { return std::to_string(v); }
 static std::string toStr(size_t v) { return std::to_string(v); }
 static std::string toStr(bool v) { return v ? "vrai" : "faux"; }
@@ -506,6 +507,77 @@ static void testGroupDuplicate() {
     CHECK_EQ(nextAddress("%I0.11.2.ERR", "BOOL"), std::string("%I0.11.3.ERR"));
 }
 
+static void testMemoryMap(const std::string& fixture) {
+    std::string ddt =
+        "\t<DDTSource DDTName=\"T_MIX\" version=\"0.01\">\r\n\t\t<structure>\r\n"
+        "\t\t\t<variables name=\"A\" typeName=\"BOOL\"></variables>\r\n"
+        "\t\t\t<variables name=\"B\" typeName=\"BOOL\"></variables>\r\n"
+        "\t\t\t<variables name=\"C\" typeName=\"INT\"></variables>\r\n"
+        "\t\t\t<variables name=\"D\" typeName=\"BYTE\"></variables>\r\n"
+        "\t\t\t<variables name=\"E\" typeName=\"DINT\"></variables>\r\n"
+        "\t\t</structure>\r\n\t</DDTSource>\r\n";
+    std::string body = var("MOT", "INT", "%MW10", "") + var("MOT_B3", "BOOL", "%MW10.3", "") +         // alias voulu
+                       var("CPT", "DINT", "%MW100", "") + var("PIEGE", "INT", "%MW101", "") +           // chevauchement
+                       var("TAB", "ARRAY[0..159] OF EBOOL", "%M1000", "") + var("BIT", "EBOOL", "%M1100", "") +
+                       var("B1", "BOOL", "%MW20.4", "") + var("B2", "BOOL", "%MW20.4", "") +
+                       var("DI1", "EBOOL", "%I0.3.44", "") + var("DI2", "EBOOL", "%i0.3.44", "") +
+                       var("MIX", "T_MIX", "%MW200", "") + var("APRES_MIX", "INT", "%MW205", "") +
+                       var("REEL", "REAL", "%MF300", "") + var("SUR_REEL", "INT", "%MW301", "");
+    std::string text = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<VariablesExchangeFile>\r\n" + ddt +
+                       "\t<dataBlock>\r\n" + body + "\t</dataBlock>\r\n</VariablesExchangeFile>\r\n";
+    Sheet sh;
+    if (!loadSheet(sh, text)) return;
+    // DDT : 2 BOOL (2 octets) + INT (2) + BYTE (1, puis alignement) + DINT (4) = 10 octets = 5 mots
+    CHECK_EQ(sh.storageBytes("T_MIX"), 10L);
+    CHECK_EQ(sh.storageUnits("T_MIX", false), 5L);
+    CHECK_EQ(sh.storageUnits("ARRAY[0..9] OF BOOL", false), 5L);
+    CHECK_EQ(sh.storageUnits("STRING[20]", false), 11L);
+    auto spans = sh.memorySpans();
+    auto ov = sh.memoryOverlaps(spans);
+    auto has = [&](const std::string& a, const std::string& b) {
+        for (auto& o : ov) {
+            std::string x = sh.doc.find(o.a)->name, y = sh.doc.find(o.b)->name;
+            if ((x == a && y == b) || (x == b && y == a)) return true;
+        }
+        return false;
+    };
+    CHECK(!has("MOT", "MOT_B3"));
+    CHECK(has("CPT", "PIEGE"));
+    CHECK(has("TAB", "BIT"));
+    CHECK(has("B1", "B2"));
+    CHECK(has("DI1", "DI2"));
+    CHECK(!has("MIX", "APRES_MIX"));     // T_MIX : %MW200..%MW204
+    CHECK(has("REEL", "SUR_REEL"));
+    CHECK_EQ(ov.size(), (size_t)5);
+    int r = rowOfName(sh, "PIEGE");
+    const Issue* is = sh.issue(sh.rows[r].key, 2);   // colonne Adresse
+    CHECK(is != nullptr);
+    if (is) CHECK(is->message.find("CPT") != std::string::npos && is->message.find("%MW101") != std::string::npos);
+    CHECK(sh.issue(sh.rows[rowOfName(sh, "MOT_B3")].key, 2) == nullptr);
+    // zones libres : %MW10 occupé, %MW20.4 occupé, %MW100..101
+    CHECK_EQ(sh.firstFree(spans, ZoneMW, 16, 0, 16), 0LL);
+    CHECK_EQ(sh.firstFree(spans, ZoneMW, 16 * 5, 10 * 16, 16), 11LL * 16);
+    CHECK_EQ(sh.firstFree(spans, ZoneMW, 16 * 10, 11 * 16, 16), 21LL * 16);   // %MW20 a un bit utilisé
+    CHECK_EQ(sh.firstFree(spans, ZoneM, 10, 1000, 1), 1160LL);
+    CHECK_EQ(memAddress(ZoneMW, 16 * 10 + 3, true), std::string("%MW10.3"));
+    // duplication : une adresse qui chevauche une variable existante est signalée
+    Sheet g;
+    if (!loadSheet(g, groupXsy(var("CPT1", "DINT", "%MW100", "") + var("AUTRE", "INT", "%MW103", "")))) return;
+    GroupDupOptions o = g.groupDefaults({g.doc.vars[0].id});
+    o.copies = 2;
+    auto pv = g.groupPreview({g.doc.vars[0].id}, o);
+    CHECK_EQ(pv[0].address, std::string("%MW102"));
+    CHECK(pv[0].addressTaken);     // %MW102..103 recouvre AUTRE
+    CHECK(!pv[1].addressTaken);    // %MW104
+    // le fichier réel : aucun chevauchement
+    std::string big = readAll(fixture);
+    Sheet f;
+    if (big.empty() || !loadSheet(f, big)) return;
+    auto fo = f.memoryOverlaps(f.memorySpans());
+    CHECK_EQ(fo.size(), (size_t)0);
+    CHECK(f.memorySpans().size() > 300);
+}
+
 int main(int argc, char** argv) {
     std::string path = argc > 1 ? argv[1] : "tests/fixtures/variables.XSY";
     testRoundtripSmall();
@@ -520,6 +592,7 @@ int main(int argc, char** argv) {
     testFormulaCellsAndFillDown();
     testElementComments();
     testGroupDuplicate();
+    testMemoryMap(path);
     testClipboard();
     testFindReplace();
     testValidation();

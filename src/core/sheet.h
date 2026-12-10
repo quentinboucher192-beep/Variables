@@ -88,6 +88,28 @@ std::string nextAddress(const std::string& address, const std::string& type);
 std::string nextAddress(const std::string& address, long units);   // units : bits ou mots occupés par la variable précédente
 const char* groupFormulaHelp();
 
+// ---- Carte mémoire : où chaque variable adressée est rangée, chevauchements, zones libres.
+// Les zones mot (%MW/%MD/%MF, %KW…, %SW…) se comptent en bits (16 par mot) pour placer aussi les %MWi.j.
+enum MemZone { ZoneM, ZoneMW, ZoneKW, ZoneS, ZoneSW, ZoneIO, ZoneCount };
+const char* memZoneName(int zone);           // "%M", "%MW", …
+bool memZoneIsWords(int zone);
+std::string memAddress(int zone, long long bit, bool asBit = false);   // 16*10+3 → "%MW10" (ou "%MW10.3")
+
+struct MemSpan {
+    uint64_t var = 0;
+    int zone = ZoneM;
+    long long start = 0, len = 0;   // en bits
+    bool wordBit = false;           // %MWi.j (bit d'un mot) : un mot et ses bits peuvent se superposer sans conflit
+    std::string address;            // ZoneIO : adresse topologique normalisée
+    long long end() const { return start + len; }
+};
+
+struct MemOverlap {
+    uint64_t a = 0, b = 0;          // a est rangée avant b
+    int zone = ZoneM;
+    long long start = 0, len = 0;   // partie commune (bits)
+};
+
 enum class Filter { All, Arrays, DdtInstances, DfbInstances, Addressed, Errors };
 
 struct DuplicateOptions {
@@ -151,6 +173,14 @@ public:
     std::vector<GroupDupRow> groupPreview(const std::vector<uint64_t>& ids, const GroupDupOptions& o) const;
     std::vector<uint64_t> groupDuplicate(const std::vector<uint64_t>& ids, const GroupDupOptions& o, std::string& err);
     long storageUnits(const std::string& type, bool bits) const;   // taille en bits (zones bit) ou en mots
+    long storageBytes(const std::string& type) const;               // octets (DDT : champs alignés sur 16 bits)
+
+    // carte mémoire
+    bool spanFor(const std::string& address, const std::string& type, MemSpan& out) const;
+    std::vector<MemSpan> memorySpans() const;
+    std::vector<MemOverlap> memoryOverlaps(const std::vector<MemSpan>& spans) const;
+    // 1re zone libre d'au moins lenBits bits dans la zone, à partir de « from », départ multiple de « align » (bits)
+    long long firstFree(const std::vector<MemSpan>& spans, int zone, long long lenBits, long long from, long long align) const;
     std::vector<std::string> duplicatePreview(uint64_t id, const DuplicateOptions& o, std::vector<std::string>* addresses = nullptr,
                                               std::vector<std::string>* comments = nullptr, int* conflicts = nullptr) const;
     std::string resizeArray(uint64_t id, long lo, long hi, int newMode /*0 copie dernier, 1 vides, 2 étirer*/);
@@ -185,6 +215,7 @@ public:
     std::string revealRow(const RowKey& k);   // déplie les parents pour afficher la ligne
 
     // validation
+    uint64_t revision = 0;   // +1 à chaque validation (donc après chaque modification)
     void validate();
     const Issue* issue(const RowKey& k, int colId) const;
     int errorCount() const, warningCount() const;
