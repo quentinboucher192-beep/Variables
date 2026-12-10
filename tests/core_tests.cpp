@@ -639,6 +639,73 @@ static void testSortAndScope() {
     CHECK_EQ(sh.find("E", o).size(), (size_t)2);          // noms e1, E2 seulement
 }
 
+static std::string rowNames(const Sheet& sh) {
+    std::string r;
+    for (auto& row : sh.rows) if (row.key.path.empty()) r += (r.empty() ? "" : ",") + sh.doc.find(row.key.var)->name;
+    return r;
+}
+
+static void testColumnFilters() {
+    Sheet sh;
+    if (!loadSheet(sh, groupXsy(var("DI1", "EBOOL", "%I0.3.4", "Antenne 5 fuite") + var("DI2", "EBOOL", "%I0.4.1", "Antenne 6") +
+                               var("CPT", "DINT", "%MW100", "Compteur") + var("MOT", "INT", "%MW150", "") +
+                               var("LIBRE", "INT", "", "Antenne 5") + var("HAUT", "INT", "%MW300", "Haut")))) return;
+    // valeurs cochées : Type = EBOOL ou INT
+    ColumnFilter ft;
+    ft.useValues = true;
+    ft.values = {"EBOOL", "INT"};
+    sh.colFilters[1] = ft;
+    sh.rebuildRows();
+    CHECK_EQ(rowNames(sh), std::string("DI1,DI2,MOT,LIBRE,HAUT"));
+    CHECK_EQ(sh.activeColumnFilters(), 1);
+    // valeurs distinctes de l'adresse : seulement parmi les lignes qui passent le filtre de Type, vides en dernier
+    auto dv = sh.distinctValues(2);
+    CHECK_EQ(dv.size(), (size_t)5);
+    if (dv.size() == 5) { CHECK_EQ(dv[0].first, std::string("%I0.3.4")); CHECK_EQ(dv[4].first, std::string("")); }
+    // distinctValues du Type ignore son propre filtre
+    CHECK_EQ(sh.distinctValues(1).size(), (size_t)3);
+    // condition : commentaire contient « antenne 5 » (sans casse)
+    ColumnFilter fc;
+    fc.op1 = ColumnFilter::Contains;
+    fc.text1 = "antenne 5";
+    sh.colFilters[4] = fc;
+    sh.rebuildRows();
+    CHECK_EQ(rowNames(sh), std::string("DI1,LIBRE"));
+    // adresse entre %MW100 et %MW200 (position réelle), ET
+    sh.clearColumnFilters();
+    ColumnFilter fa;
+    fa.op1 = ColumnFilter::GreaterEq; fa.text1 = "%MW100";
+    fa.op2 = ColumnFilter::Less; fa.text2 = "%MW200";
+    fa.both = true;
+    sh.colFilters[2] = fa;
+    sh.rebuildRows();
+    CHECK_EQ(rowNames(sh), std::string("CPT,MOT"));
+    // OU : commence par %I ou vide
+    ColumnFilter fo;
+    fo.op1 = ColumnFilter::StartsWith; fo.text1 = "%i0.3";
+    fo.op2 = ColumnFilter::Empty;
+    fo.both = false;
+    sh.colFilters[2] = fo;
+    sh.rebuildRows();
+    CHECK_EQ(rowNames(sh), std::string("DI1,LIBRE"));
+    // rechercher seulement dans les lignes affichées
+    Sheet::FindOptions o;
+    CHECK_EQ(sh.find("Antenne", o).size(), (size_t)3);
+    o.visibleOnly = true;
+    CHECK_EQ(sh.find("Antenne", o).size(), (size_t)2);
+    // afficher une variable filtrée : les filtres sont effacés et signalés
+    sh.revealRow(RowKey{sh.doc.vars[2].id, ""});
+    CHECK(sh.filtersCleared);
+    CHECK_EQ(sh.activeColumnFilters(), 0);
+    CHECK_EQ(sh.rows.size(), (size_t)6);
+    // expression régulière, et nombres
+    ColumnFilter fr;
+    fr.op1 = ColumnFilter::Regex; fr.text1 = "^DI\\d$";
+    sh.colFilters[0] = fr;
+    sh.rebuildRows();
+    CHECK_EQ(rowNames(sh), std::string("DI1,DI2"));
+}
+
 int main(int argc, char** argv) {
     std::string path = argc > 1 ? argv[1] : "tests/fixtures/variables.XSY";
     testRoundtripSmall();
@@ -655,6 +722,7 @@ int main(int argc, char** argv) {
     testGroupDuplicate();
     testMemoryMap(path);
     testSortAndScope();
+    testColumnFilters();
     testClipboard();
     testFindReplace();
     testValidation();

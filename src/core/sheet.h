@@ -110,6 +110,18 @@ struct MemOverlap {
     long long start = 0, len = 0;   // partie commune (bits)
 };
 
+// Filtre d'une colonne (comme le filtre automatique d'Excel) : valeurs cochées et/ou une ou deux conditions.
+struct ColumnFilter {
+    bool useValues = false;              // sinon toutes les valeurs passent
+    std::set<std::string> values;        // valeurs retenues (texte affiché ; "" = cellules vides)
+    enum Op { None, Contains, NotContains, StartsWith, EndsWith, Equals, NotEquals, Greater, GreaterEq, Less, LessEq, Regex, Empty, NotEmpty };
+    Op op1 = None, op2 = None;
+    std::string text1, text2;
+    bool both = true;                    // ET (sinon OU) entre les deux conditions
+    bool active() const { return useValues || op1 != None || op2 != None; }
+};
+const char* filterOpName(int op);
+
 enum class Filter { All, Arrays, DdtInstances, DfbInstances, Addressed, Errors };
 
 struct DuplicateOptions {
@@ -130,6 +142,8 @@ public:
     std::map<std::pair<std::string, int>, CellExtra> extras;
     Filter filter = Filter::All;
     std::string quickFilter;                  // filtre texte de la liste
+    std::map<int, ColumnFilter> colFilters;   // filtres par colonne (id de colonne)
+    bool filtersCleared = false;              // revealRow a dû effacer des filtres pour montrer une ligne
     std::vector<Issue> issues;
     std::map<std::pair<std::string, int>, size_t> issueAt;
     std::string filePath;
@@ -212,6 +226,7 @@ public:
     struct FindOptions {
         bool matchCase = false, wholeWord = false, regex = false, includeCollapsed = true;
         int colId = -1;
+        bool visibleOnly = false;            // seulement les variables affichées (filtres)
         bool selectionOnly = false;          // seulement dans scopeRows × scopeCols (sélection figée à l'ouverture)
         std::set<std::string> scopeRows;     // RowKey::str() des lignes sélectionnées
         std::set<int> scopeCols;             // colonnes sélectionnées
@@ -227,7 +242,19 @@ public:
     static constexpr int SORT_IMPORT = -100;
     struct SortKey { int colId = 0; bool ascending = true; };
     int sortVariables(const std::vector<SortKey>& keys, const std::vector<uint64_t>& ids = {});
-    int compareForSort(const RowKey& a, const RowKey& b, int colId) const;   // <0, 0, >0 (vides en dernier : géré par l'appelant)
+    int compareForSort(const RowKey& a, const RowKey& b, int colId) const;
+    int compareText(const std::string& x, const std::string& typeX, const std::string& y, const std::string& typeY, int colId) const;
+
+    // filtres par colonne
+    bool passesColumnFilters(const Variable& v, int exceptCol = -1) const;
+    bool matchesColumnFilter(const Variable& v, int colId, const ColumnFilter& f) const;
+    // valeurs distinctes d'une colonne parmi les variables qui passent les AUTRES filtres : (valeur, nombre), triées
+    std::vector<std::pair<std::string, int>> distinctValues(int colId) const;
+    int activeColumnFilters() const;
+    bool passesFilter(const Variable& v) const;        // filtre du panneau + filtre texte + filtres de colonnes
+    bool passesPanelFilter(const Variable& v) const;   // filtre du panneau + filtre texte seulement
+    void clearColumnFilters();
+    bool isVisible(const Variable& v) const { return passesFilter(v); }   // <0, 0, >0 (vides en dernier : géré par l'appelant)
 
     // validation
     uint64_t revision = 0;   // +1 à chaque validation (donc après chaque modification)
@@ -252,7 +279,6 @@ private:
     Snapshot snap(const std::string& label) const;
     void restore(const Snapshot& s);
     void addChildren(const Variable& v, const std::string& path, const std::string& type, int depth);
-    bool passesFilter(const Variable& v) const;
     std::string setDirect(const RowKey& k, int colId, const std::string& v);
     std::vector<std::string> seriesFor(const std::vector<RowKey>& src, int colId, int count, bool copyOnly, std::vector<std::string>* formulas, long* nStart) const;
 };

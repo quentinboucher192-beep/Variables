@@ -74,6 +74,10 @@ void Sheet::removeColumn(int colId) {
 // ------------------------------------------------------------------ lignes
 
 bool Sheet::passesFilter(const Variable& v) const {
+    return passesPanelFilter(v) && (colFilters.empty() || passesColumnFilters(v));
+}
+
+bool Sheet::passesPanelFilter(const Variable& v) const {
     if (!quickFilter.empty()) {
         std::string q = toUpper(quickFilter);
         if (toUpper(v.name).find(q) == std::string::npos && toUpper(v.type).find(q) == std::string::npos &&
@@ -157,7 +161,7 @@ int Sheet::rowOf(const RowKey& k) const {
 std::string Sheet::revealRow(const RowKey& k) {
     const Variable* v = doc.find(k.var);
     if (!v) return "ligne introuvable";
-    if (!passesFilter(*v)) { filter = Filter::All; quickFilter.clear(); }
+    if (!passesFilter(*v)) { filter = Filter::All; quickFilter.clear(); if (activeColumnFilters()) filtersCleared = true; colFilters.clear(); }
     std::string p;
     auto segs = splitPath(k.path);
     expanded.insert(RowKey{k.var, ""}.str());
@@ -1622,6 +1626,7 @@ std::vector<Sheet::Match> Sheet::find(const std::string& what, const FindOptions
         if (matchText(v, what, o)) out.push_back({k, col, v});
     };
     for (auto& v : doc.vars) {
+        if (o.visibleOnly && !passesFilter(v)) continue;
         RowKey vk{v.id, ""};
         for (auto& c : columns) {
             if (c.kind == ColKind::Work) continue;
@@ -1637,6 +1642,7 @@ std::vector<Sheet::Match> Sheet::find(const std::string& what, const FindOptions
         if (!c || c->kind != ColKind::Work) continue;
         size_t bar = key.first.find('|');
         RowKey rk{std::stoull(key.first.substr(0, bar)), key.first.substr(bar + 1)};
+        if (o.visibleOnly) { const Variable* pv = doc.find(rk.var); if (!pv || !passesFilter(*pv)) continue; }
         test(rk, key.second);
     }
     return out;
@@ -1729,12 +1735,15 @@ static bool parseNumber(const std::string& s, double& v) {
 
 int Sheet::compareForSort(const RowKey& a, const RowKey& b, int colId) const {
     if (colId == SORT_IMPORT) return a.var < b.var ? -1 : a.var > b.var ? 1 : 0;
-    std::string x = value(a, colId), y = value(b, colId);
+    const Variable* va = doc.find(a.var);
+    const Variable* vb = doc.find(b.var);
+    return compareText(value(a, colId), va ? va->type : "INT", value(b, colId), vb ? vb->type : "INT", colId);
+}
+
+int Sheet::compareText(const std::string& x, const std::string& typeX, const std::string& y, const std::string& typeY, int colId) const {
     if (colId == COL_ADDR) {   // adresses : zone puis position réelle (%MD4 entre %MW3 et %MW5)
-        const Variable* va = doc.find(a.var);
-        const Variable* vb = doc.find(b.var);
         MemSpan sa, sb;
-        if (va && vb && spanFor(x, va->type, sa) && spanFor(y, vb->type, sb) && sa.zone == sb.zone && sa.zone != ZoneIO) {
+        if (spanFor(x, typeX, sa) && spanFor(y, typeY, sb) && sa.zone == sb.zone && sa.zone != ZoneIO) {
             if (sa.start != sb.start) return sa.start < sb.start ? -1 : 1;
             if (sa.wordBit != sb.wordBit) return sa.wordBit ? 1 : -1;
             return 0;
@@ -1784,6 +1793,92 @@ int Sheet::sortVariables(const std::vector<SortKey>& keys, const std::vector<uin
     rebuildRows();
     validate();
     return (int)slots.size();
+}
+
+// ------------------------------------------------------------------ filtres par colonne
+
+const char* filterOpName(int op) {
+    static const char* n[] = {"(aucune condition)", "contient", "ne contient pas", "commence par", "se termine par", "est égal à", "est différent de",
+                              "est supérieur à", "est supérieur ou égal à", "est inférieur à", "est inférieur ou égal à", "correspond à l'expression régulière",
+                              "est vide", "n'est pas vide"};
+    return op >= 0 && op <= ColumnFilter::NotEmpty ? n[op] : "?";
+}
+
+static bool condMatch(const Sheet& sh, const std::string& val, const std::string& type, int colId, ColumnFilter::Op op, const std::string& arg) {
+    std::string v = toUpper(val), a = toUpper(arg);
+    switch (op) {
+        case ColumnFilter::None: return true;
+        case ColumnFilter::Contains: return v.find(a) != std::string::npos;
+        case ColumnFilter::NotContains: return v.find(a) == std::string::npos;
+        case ColumnFilter::StartsWith: return v.compare(0, a.size(), a) == 0;
+        case ColumnFilter::EndsWith: return v.size() >= a.size() && v.compare(v.size() - a.size(), a.size(), a) == 0;
+        case ColumnFilter::Equals: return trim(v) == trim(a);
+        case ColumnFilter::NotEquals: return trim(v) != trim(a);
+        case ColumnFilter::Empty: return trim(v).empty();
+        case ColumnFilter::NotEmpty: return !trim(v).empty();
+        case ColumnFilter::Regex:
+            try { return std::regex_search(val, std::regex(arg, std::regex::ECMAScript | std::regex::icase)); } catch (...) { return false; }
+        default: break;
+    }
+    if (trim(val).empty()) return false;   // comparaisons : les vides ne passent pas
+    int c = sh.compareText(val, type, arg, "INT", colId);
+    switch (op) {
+        case ColumnFilter::Greater: return c > 0;
+        case ColumnFilter::GreaterEq: return c >= 0;
+        case ColumnFilter::Less: return c < 0;
+        case ColumnFilter::LessEq: return c <= 0;
+        default: return true;
+    }
+}
+
+bool Sheet::matchesColumnFilter(const Variable& v, int colId, const ColumnFilter& f) const {
+    if (!f.active()) return true;
+    std::string val = value(RowKey{v.id, ""}, colId);
+    if (f.useValues && !f.values.count(trim(val))) return false;
+    bool has1 = f.op1 != ColumnFilter::None, has2 = f.op2 != ColumnFilter::None;
+    if (!has1 && !has2) return true;
+    bool m1 = has1 ? condMatch(*this, val, v.type, colId, f.op1, f.text1) : f.both;
+    bool m2 = has2 ? condMatch(*this, val, v.type, colId, f.op2, f.text2) : f.both;
+    if (!has1) return m2;
+    if (!has2) return m1;
+    return f.both ? (m1 && m2) : (m1 || m2);
+}
+
+bool Sheet::passesColumnFilters(const Variable& v, int exceptCol) const {
+    for (auto& [col, f] : colFilters) {
+        if (col == exceptCol || !f.active() || !column(col)) continue;
+        if (!matchesColumnFilter(v, col, f)) return false;
+    }
+    return true;
+}
+
+std::vector<std::pair<std::string, int>> Sheet::distinctValues(int colId) const {
+    std::map<std::string, int> count;
+    std::map<std::string, std::string> typeOf;
+    // les autres filtres s'appliquent (comme Excel), pas celui de cette colonne
+    for (auto& v : doc.vars) {
+        if (v.type == "#ELEMENT") continue;
+        if (!passesColumnFilters(v, colId) || !passesPanelFilter(v)) continue;
+        std::string val = trim(value(RowKey{v.id, ""}, colId));
+        if (!count[val]++) typeOf[val] = v.type;
+    }
+    std::vector<std::pair<std::string, int>> out(count.begin(), count.end());
+    std::stable_sort(out.begin(), out.end(), [&](const auto& a, const auto& b) {
+        if (a.first.empty() != b.first.empty()) return b.first.empty();   // (vides) en dernier
+        return compareText(a.first, typeOf[a.first], b.first, typeOf[b.first], colId) < 0;
+    });
+    return out;
+}
+
+int Sheet::activeColumnFilters() const {
+    int n = 0;
+    for (auto& [c, f] : colFilters) if (f.active() && column(c)) ++n;
+    return n;
+}
+
+void Sheet::clearColumnFilters() {
+    colFilters.clear();
+    rebuildRows();
 }
 
 // ------------------------------------------------------------------ validation

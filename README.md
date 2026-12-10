@@ -60,6 +60,7 @@ Aide complète dans l'application : **F1** (raccourcis, formules avec exemples, 
 | Ctrl+Alt+V | Coller comme nouvelles variables |
 | Ctrl+M | Carte mémoire |
 | Ctrl+Maj+T | Trier (jusqu'à 3 colonnes) |
+| Ctrl+Maj+L | Filtrer la colonne courante / effacer tous les filtres |
 | Ctrl+D / Ctrl+Maj+D | Dupliquer la sélection (bloc, numéros continués) / dupliquer le groupe × N |
 | Ctrl+B | Remplir vers le bas |
 | Ctrl++ / Ctrl+- (pavé numérique) | Insérer / supprimer une ligne |
@@ -91,7 +92,7 @@ voie en `%MW20` : `=20+ENT(R*2/16)` et `=MOD(R*2;16)`. L'aperçu signale en ambr
 (suffixe `_2`) et les adresses déjà utilisées, en rouge les formules invalides. **Ctrl+D** fait une copie du
 bloc juste en dessous avec les règles par défaut (E1, E2 → E3, E4) ; Ctrl+Z annule.
 
-## Rechercher dans la sélection, trier
+## Rechercher dans la sélection, trier, filtrer
 
 - **Ctrl+F / Ctrl+H dans une sélection** : sélectionnez une plage puis Ctrl+F ou Ctrl+H ; « Dans la sélection
   seulement » est coché et la plage est figée (teintée en jaune pâle) pendant qu'on parcourt les résultats.
@@ -101,6 +102,16 @@ bloc juste en dessous avec les règles par défaut (E1, E2 → E3, E4) ; Ctrl+Z 
   (Ctrl+Maj+T) sur 3 colonnes. Ordre naturel (E2 avant E10), nombres comparés comme des nombres, vides en dernier,
   adresses par zone puis position réelle (`%MD4` entre `%MW3` et `%MW5`). L'ordre est repris dans le XSY exporté ;
   Ctrl+Z annule.
+- **Filtrer par colonne** (comme le filtre automatique d'Excel) : entonnoir à gauche du triangle de tri, clic
+  droit › *Filtrer…*, ou Ctrl+Maj+L sur la colonne courante. Cochez les valeurs à garder (Type = `EBOOL` et `INT`
+  seulement, « (Vides) » pour les cellules vides) et/ou posez jusqu'à deux conditions reliées par Et / Ou :
+  contient, commence par (adresse commence par `%I0.3.`), supérieur ou égal (adresse ≥ `%MW100`, comparée par zone
+  et position), expression régulière, est vide… Les filtres de plusieurs colonnes se combinent ; la colonne
+  filtrée est soulignée en bleu et la barre d'état affiche « Filtres : Type, Adresse · 49 / 667 variables » avec
+  un bouton *Effacer les filtres* (aussi Affichage › Effacer tous les filtres, ou Ctrl+Maj+L).
+  Remplir vers le bas, copier, supprimer et Rechercher / remplacer ne touchent que les lignes affichées (case
+  « Seulement les variables affichées », cochée d'office quand un filtre est actif) ; aller à une variable masquée
+  efface les filtres. Les filtres ne sont pas enregistrés dans le XSY.
 
 ## Carte mémoire et chevauchements
 

@@ -7,6 +7,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <regex>
 #include <set>
 #include <sstream>
 #include "../core/sheet.h"
@@ -98,6 +99,12 @@ struct State {
     uint64_t sortRev = 0;          // révision de la feuille juste après le tri (l'indicateur disparaît à la modification suivante)
     struct SortLevel { int colId = 0; bool asc = true; bool on = false; };
     SortLevel sortLevels[3];
+    // filtre par colonne (panneau ouvert depuis l'entonnoir d'un en-tête)
+    int fltCol = -1;
+    ColumnFilter fltWork;
+    char fltText1[256] = "", fltText2[256] = "", fltSearch[128] = "";
+    std::vector<std::pair<std::string, int>> fltVals;
+    std::vector<char> fltChecked;
     bool sortSelOnly = false;
     // rechercher dans la sélection
     std::string findScopeLabel;
@@ -465,6 +472,7 @@ std::string cellName(int row, int colId) { return columnLetters(colId) + std::to
 
 void selectKey(const RowKey& k, int colId) {
     st.sheet.revealRow(k);
+    if (st.sheet.filtersCleared) { st.sheet.filtersCleared = false; toast("Filtres effacés pour afficher la variable"); }
     int r = st.sheet.rowOf(k);
     if (r < 0) return;
     int c = 0;
@@ -739,6 +747,7 @@ void openFind(bool replace) {
     bool range = selR0() != selR1() || selC0() != selC1();
     if (range) { captureFindScope(); st.findOpt.selectionOnly = true; }
     else if (!st.showFind) st.findOpt.selectionOnly = false;
+    if (!st.showFind) st.findOpt.visibleOnly = st.sheet.activeColumnFilters() > 0 || st.sheet.filter != Filter::All || !st.sheet.quickFilter.empty();
     st.findResults.clear();
     st.findIndex = -1;
     st.showFind = true;
@@ -848,6 +857,160 @@ void contextMenuItems() {
     if (menuItem(isElem ? "Supprimer l'élément" : "Supprimer la ligne", "Ctrl+-", false, isVar || isElem)) cmdDeleteRows();
 }
 
+// ------------------------------------------------------------------ filtres par colonne (comme le filtre automatique d'Excel)
+
+int openFilterLater = -1;
+
+void filtersChanged(const std::string& msg) {
+    Sheet& sh = st.sheet;
+    sh.rebuildRows();
+    clampSel();
+    int n = 0;
+    for (auto& v : sh.doc.vars) if (v.type != "#ELEMENT") ++n;
+    int shown = 0;
+    for (auto& v : sh.doc.vars) if (v.type != "#ELEMENT" && sh.passesFilter(v)) ++shown;
+    toast(msg + " · " + std::to_string(shown) + " / " + std::to_string(n) + " variables affichées");
+}
+
+void clearColumnFilter(int colId) {
+    const Column* c = st.sheet.column(colId);
+    st.sheet.colFilters.erase(colId);
+    filtersChanged("Filtre de « " + (c ? c->title : std::string()) + " » effacé");
+}
+
+void clearAllFilters() {
+    st.sheet.colFilters.clear();
+    filtersChanged("Filtres effacés");
+}
+
+void openColumnFilter(int colId) {
+    Sheet& sh = st.sheet;
+    st.fltCol = colId;
+    auto it = sh.colFilters.find(colId);
+    st.fltWork = it != sh.colFilters.end() ? it->second : ColumnFilter{};
+    std::snprintf(st.fltText1, sizeof st.fltText1, "%s", st.fltWork.text1.c_str());
+    std::snprintf(st.fltText2, sizeof st.fltText2, "%s", st.fltWork.text2.c_str());
+    st.fltSearch[0] = 0;
+    st.fltVals = sh.distinctValues(colId);
+    st.fltChecked.assign(st.fltVals.size(), 1);
+    if (st.fltWork.useValues)
+        for (size_t i = 0; i < st.fltVals.size(); ++i) st.fltChecked[i] = st.fltWork.values.count(st.fltVals[i].first) ? 1 : 0;
+    ImGui::OpenPopup("##colfilter");
+}
+
+static bool fltSearchMatch(const std::string& v) {
+    if (!st.fltSearch[0]) return true;
+    std::string a = toUpper(v.empty() ? "(Vides)" : v), b = toUpper(st.fltSearch);
+    return a.find(b) != std::string::npos;
+}
+
+void columnFilterPopup() {
+    Sheet& sh = st.sheet;
+    ImGui::SetNextWindowSize(ImVec2(400 * S, 0));
+    if (!ImGui::BeginPopup("##colfilter")) return;
+    const Column* c = sh.column(st.fltCol);
+    std::string t = c ? c->title : "";
+    ImGui::PushFont(fBold);
+    ImGui::Text("Filtrer « %s »", t.c_str());
+    ImGui::PopFont();
+    ImGui::Separator();
+    if (menuItem(("Trier par " + t + " : croissant").c_str())) { doSort({{st.fltCol, true}}, false); ImGui::CloseCurrentPopup(); }
+    if (menuItem(("Trier par " + t + " : décroissant").c_str())) { doSort({{st.fltCol, false}}, false); ImGui::CloseCurrentPopup(); }
+    auto it = sh.colFilters.find(st.fltCol);
+    bool had = it != sh.colFilters.end() && it->second.active();
+    if (menuItem(("Effacer le filtre de « " + t + " »").c_str(), nullptr, false, had)) { clearColumnFilter(st.fltCol); ImGui::CloseCurrentPopup(); }
+    if (menuItem("Effacer tous les filtres", nullptr, false, sh.activeColumnFilters() > 0)) { clearAllFilters(); ImGui::CloseCurrentPopup(); }
+    ImGui::Separator();
+
+    // conditions texte
+    ImGui::TextUnformatted("Afficher les lignes dont la valeur :");
+    auto condRow = [&](const char* id, ColumnFilter::Op& op, char* buf, size_t n) {
+        ImGui::PushID(id);
+        ImGui::SetNextItemWidth(205 * S);
+        if (ImGui::BeginCombo("##op", filterOpName(op))) {
+            for (int o = ColumnFilter::None; o <= ColumnFilter::NotEmpty; ++o)
+                if (ImGui::Selectable(filterOpName(o), o == op)) op = (ColumnFilter::Op)o;
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+        bool needsText = op != ColumnFilter::None && op != ColumnFilter::Empty && op != ColumnFilter::NotEmpty;
+        ImGui::BeginDisabled(!needsText);
+        ImGui::SetNextItemWidth(-1);
+        ImGui::PushFont(fMono);
+        ImGui::InputText("##txt", buf, n);
+        ImGui::PopFont();
+        ImGui::EndDisabled();
+        if (op == ColumnFilter::Regex && buf[0]) {
+            try { std::regex r(buf); } catch (...) { ImGui::TextColored(v4(C_RED), "Expression régulière invalide"); }
+        }
+        ImGui::PopID();
+    };
+    condRow("c1", st.fltWork.op1, st.fltText1, sizeof st.fltText1);
+    if (ImGui::RadioButton("Et", st.fltWork.both)) st.fltWork.both = true;
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Ou", !st.fltWork.both)) st.fltWork.both = false;
+    condRow("c2", st.fltWork.op2, st.fltText2, sizeof st.fltText2);
+    ImGui::Separator();
+
+    // liste des valeurs à cocher
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+    ImGui::InputTextWithHint("##fs", "Rechercher dans les valeurs…", st.fltSearch, sizeof st.fltSearch);
+    std::vector<int> idx;
+    for (size_t i = 0; i < st.fltVals.size(); ++i) if (fltSearchMatch(st.fltVals[i].first)) idx.push_back((int)i);
+    int nOn = 0;
+    for (int i : idx) nOn += st.fltChecked[i];
+    ImGui::BeginChild("##fv", ImVec2(0, 230 * S), ImGuiChildFlags_Borders);
+    {
+        bool all = !idx.empty() && nOn == (int)idx.size();
+        if (nOn > 0 && !all) ImGui::PushItemFlag(ImGuiItemFlags_MixedValue, true);
+        bool b = all;
+        if (ImGui::Checkbox(st.fltSearch[0] ? "(Sélectionner tous les résultats)" : "(Tout sélectionner)", &b))
+            for (int i : idx) st.fltChecked[i] = b ? 1 : 0;
+        if (nOn > 0 && !all) ImGui::PopItemFlag();
+        ImGui::PushFont(fMono);
+        ImGuiListClipper clip;
+        clip.Begin((int)idx.size());
+        while (clip.Step())
+            for (int k = clip.DisplayStart; k < clip.DisplayEnd; ++k) {
+                int i = idx[k];
+                auto& [v, n] = st.fltVals[i];
+                std::string lbl = (v.empty() ? std::string("(Vides)") : v) + "  (" + std::to_string(n) + ")##" + std::to_string(i);
+                bool on = st.fltChecked[i];
+                if (ImGui::Checkbox(lbl.c_str(), &on)) st.fltChecked[i] = on;
+            }
+        ImGui::PopFont();
+    }
+    ImGui::EndChild();
+    if (st.fltSearch[0]) ImGui::TextDisabled("%d trouvée%s sur %d · OK garde seulement celles-ci", (int)idx.size(), idx.size() > 1 ? "s" : "", (int)st.fltVals.size());
+    else ImGui::TextDisabled("%d valeur%s différente%s", (int)st.fltVals.size(), st.fltVals.size() > 1 ? "s" : "", st.fltVals.size() > 1 ? "s" : "");
+    ImGui::Separator();
+    bool any = nOn > 0;
+    if (btn("OK", true, ImVec2(90 * S, 0), any) || (any && ImGui::IsKeyPressed(ImGuiKey_Enter) && !ImGui::IsAnyItemActive())) {
+        ColumnFilter f = st.fltWork;
+        f.text1 = st.fltText1;
+        f.text2 = st.fltText2;
+        if (f.op1 == ColumnFilter::None && f.op2 != ColumnFilter::None) { f.op1 = f.op2; f.text1 = f.text2; f.op2 = ColumnFilter::None; f.text2.clear(); }
+        f.values.clear();
+        bool all = true;
+        for (size_t i = 0; i < st.fltVals.size(); ++i) {
+            bool on = st.fltChecked[i] && fltSearchMatch(st.fltVals[i].first);
+            if (on) f.values.insert(st.fltVals[i].first);
+            else all = false;
+        }
+        f.useValues = !all;
+        if (all) f.values.clear();
+        if (f.active()) sh.colFilters[st.fltCol] = f;
+        else sh.colFilters.erase(st.fltCol);
+        filtersChanged(f.active() ? "Filtre appliqué sur « " + t + " »" : "Filtre de « " + t + " » effacé");
+        ImGui::CloseCurrentPopup();
+    }
+    if (!any && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Cochez au moins une valeur");
+    ImGui::SameLine();
+    if (btn("Annuler", false, ImVec2(90 * S, 0))) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
 void headerMenu() {
     if (!ImGui::BeginPopup("##header")) return;
     {
@@ -862,6 +1025,12 @@ void headerMenu() {
         }
         if (menuItem("Tri personnalisé (plusieurs colonnes)…")) openSortDialog(st.headerCol);
         if (menuItem("Revenir à l'ordre d'import")) doSort({{Sheet::SORT_IMPORT, true}}, false);
+        ImGui::Separator();
+        auto fit = st.sheet.colFilters.find(st.headerCol);
+        bool filtered = fit != st.sheet.colFilters.end() && fit->second.active();
+        if (menuItem(("Filtrer par " + t + "…").c_str())) openFilterLater = st.headerCol;
+        if (menuItem(("Effacer le filtre de « " + t + " »").c_str(), nullptr, false, filtered)) clearColumnFilter(st.headerCol);
+        if (menuItem("Effacer tous les filtres", nullptr, false, st.sheet.activeColumnFilters() > 0)) clearAllFilters();
         ImGui::Separator();
     }
     ImGui::PushFont(fBold);
@@ -925,6 +1094,7 @@ void mainMenu() {
         if (menuItem("Tout replier")) st.sheet.expandAll(false);
         ImGui::Separator();
         if (menuItem("Carte mémoire", "Ctrl+M", st.showMap)) st.showMap = !st.showMap;
+        if (menuItem("Effacer tous les filtres de colonnes", "Ctrl+Maj+L", false, st.sheet.activeColumnFilters() > 0)) clearAllFilters();
         ImGui::Separator();
         if (ImGui::BeginMenu("Colonnes")) {
             for (auto& c : st.sheet.columns) {
@@ -1379,6 +1549,19 @@ void statusBar() {
     ImGui::PushFont(fMono);
     cellBox(std::to_string(sh.doc.vars.size()) + " variables · " + std::to_string(sh.doc.ddts.size()) + " DDT · " + std::to_string(sh.doc.dfbs.size()) + " DFB · " +
                 std::to_string(sh.rows.size()) + " lignes affichées", 0, C_TEXT);
+    if (int nf = sh.activeColumnFilters()) {
+        int shown = 0, total = 0;
+        for (auto& v : sh.doc.vars) if (v.type != "#ELEMENT") { ++total; if (sh.passesFilter(v)) ++shown; }
+        std::string names;
+        for (auto& [cid, f] : sh.colFilters)
+            if (f.active()) if (const Column* c = sh.column(cid)) names += (names.empty() ? "" : ", ") + c->title;
+        cellBox("Filtres : " + names + " · " + std::to_string(shown) + " / " + std::to_string(total) + " variables", C_TIP, C_TEXT);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%d colonne%s filtrée%s (soulignées en bleu dans l'en-tête).", nf, nf > 1 ? "s" : "", nf > 1 ? "s" : "");
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8 * S, 3 * S));
+        if (btn("Effacer les filtres")) clearAllFilters();
+        ImGui::PopStyleVar();
+        ImGui::SameLine(0, 4 * S);
+    }
     int n = (selR1() - selR0() + 1) * (selC1() - selC0() + 1);
     cellBox("Sélection : " + std::to_string(n) + " cellule" + (n > 1 ? "s" : ""), 0, C_TEXT);
     int ne = sh.errorCount(), nw = sh.warningCount();
@@ -1448,6 +1631,23 @@ void grid() {
             bool hoverHdr = ImGui::IsItemHovered();
             bool hoverSort = hoverHdr && sr.Contains(ImGui::GetMousePos());
             bool sorted = st.sortCol == cid && st.sortRev == sh.revision;
+            ImRect fr(ImVec2(hr.Max.x - 36 * S, hr.Min.y), ImVec2(hr.Max.x - 18 * S, hr.Max.y));
+            bool hoverFilt = hoverHdr && fr.Contains(ImGui::GetMousePos());
+            auto fit = sh.colFilters.find(cid);
+            bool filtered = fit != sh.colFilters.end() && fit->second.active();
+            {
+                ImDrawList* hdl = ImGui::GetWindowDrawList();
+                if (filtered) hdl->AddRectFilled(ImVec2(hr.Min.x + 1, hr.Max.y - 3 * S), ImVec2(hr.Max.x - 1, hr.Max.y - 1), C_ACCENT);
+                if (hoverFilt) hdl->AddRectFilled(fr.Min + ImVec2(1, 2), fr.Max - ImVec2(1, 2), C_SEL);
+                if (filtered || hoverHdr) {
+                    ImU32 col = filtered || hoverFilt ? C_ACCENT : C_MID;
+                    ImVec2 c((fr.Min.x + fr.Max.x) * 0.5f, (fr.Min.y + fr.Max.y) * 0.5f);
+                    float w = 5 * S;
+                    hdl->AddTriangleFilled(c + ImVec2(-w, -w * 0.8f), c + ImVec2(w, -w * 0.8f), c + ImVec2(0, w * 0.35f), col);
+                    hdl->AddRectFilled(c + ImVec2(-1.2f * S, 0), c + ImVec2(1.2f * S, w * 0.95f), col);
+                }
+            }
+            if (hoverFilt) ImGui::SetTooltip(filtered ? "Filtre actif sur cette colonne — clic : modifier" : "Filtrer les variables selon cette colonne");
             {
                 ImDrawList* hdl = ImGui::GetWindowDrawList();
                 ImVec2 c((sr.Min.x + sr.Max.x) * 0.5f, (sr.Min.y + sr.Max.y) * 0.5f);
@@ -1465,7 +1665,8 @@ void grid() {
             if (hoverSort) ImGui::SetTooltip(sorted ? (st.sortAsc ? "Trié croissant — clic : décroissant" : "Trié décroissant — clic : croissant")
                                                     : "Trier les variables selon cette colonne (clic droit : plus d'options)");
             if (ImGui::IsItemClicked(1)) { st.headerCol = cid; ImGui::OpenPopup("##header"); }
-            if (ImGui::IsItemClicked(0) && hoverSort) sortByColumn(cid, sorted ? !st.sortAsc : true);
+            if (ImGui::IsItemClicked(0) && hoverFilt) openColumnFilter(cid);
+            else if (ImGui::IsItemClicked(0) && hoverSort) sortByColumn(cid, sorted ? !st.sortAsc : true);
             else if (ImGui::IsItemClicked(0) && !sh.rows.empty()) {   // sélectionne la colonne
                 int vi = (int)(std::find(st.vis.begin(), st.vis.end(), sh.columns[i].id) - st.vis.begin());
                 st.anchor = {0, vi};
@@ -1473,6 +1674,8 @@ void grid() {
             }
         }
         headerMenu();
+        if (openFilterLater >= 0) { openColumnFilter(openFilterLater); openFilterLater = -1; }
+        columnFilterPopup();
         // colonne courante hors de la vue (déplacement au clavier) : défilement horizontal minimal
         if (st.scrollCol && st.cur.col >= 0 && st.cur.col < (int)st.vis.size()) {
             ImGuiTable* t = ImGui::GetCurrentTable();
@@ -2106,6 +2309,12 @@ void findWindow() {
     ImGui::Checkbox("Expression régulière", &st.findOpt.regex);
     ImGui::Checkbox("Chercher aussi dans les éléments repliés", &st.findOpt.includeCollapsed);
     {
+        bool was = st.findOpt.visibleOnly;
+        ImGui::Checkbox("Seulement les variables affichées (filtres)", &st.findOpt.visibleOnly);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Ignore les variables masquées par les filtres de colonnes ou de la liste de gauche.\nDécoché : un résultat masqué efface les filtres pour être affiché.");
+        if (st.findOpt.visibleOnly != was) { st.findResults.clear(); st.findIndex = -1; }
+    }
+    {
         bool was = st.findOpt.selectionOnly;
         ImGui::Checkbox("Dans la sélection seulement", &st.findOpt.selectionOnly);
         if (st.findOpt.selectionOnly && (!was && st.findOpt.scopeRows.empty())) captureFindScope();
@@ -2735,7 +2944,7 @@ void helpWindow() {
     ImGui::PopStyleColor();
     if (!vis) { ImGui::End(); return; }
     if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) st.showHelp = false;
-    const char* sections[] = {"Démarrage rapide", "Raccourcis clavier", "Formules", "Étirer et dupliquer", "Tableaux, DDT et DFB", "Presse-papier et Excel", "Rechercher, remplacer, trier", "Exporter le XSY", "Carte mémoire"};
+    const char* sections[] = {"Démarrage rapide", "Raccourcis clavier", "Formules", "Étirer et dupliquer", "Tableaux, DDT et DFB", "Presse-papier et Excel", "Rechercher, remplacer, trier, filtrer", "Exporter le XSY", "Carte mémoire"};
     ImGui::BeginChild("##hnav", ImVec2(210 * S, 0), ImGuiChildFlags_Borders);
     ImGui::SetNextItemWidth(-1);
     ImGui::InputTextWithHint("##hs", "Rechercher une formule…", st.helpSearch, sizeof st.helpSearch);
@@ -2769,7 +2978,7 @@ void helpWindow() {
                            {"Échap", "Annuler la saisie"}, {"Suppr", "Effacer les cellules sélectionnées"}, {"Ctrl+C / Ctrl+X / Ctrl+V", "Copier / couper / coller (compatible Excel, Bloc-notes)"},
                            {"Ctrl+Maj+V", "Coller les valeurs seules"}, {"Ctrl+Alt+V", "Coller comme nouvelles variables (choix des colonnes)"},
                            {"Ctrl+D / Ctrl+Maj+D", "Dupliquer la sélection / dupliquer le groupe × N"}, {"Ctrl+B", "Remplir vers le bas"}, {"Ctrl++ / Ctrl+-", "Insérer / supprimer une ligne"},
-                           {"Ctrl+A", "Tout sélectionner"}, {"Ctrl+F / Ctrl+H", "Rechercher / remplacer"}, {"Ctrl+M", "Carte mémoire"}, {"Ctrl+Maj+T", "Trier…"}, {"F1", "Cette aide"},
+                           {"Ctrl+A", "Tout sélectionner"}, {"Ctrl+F / Ctrl+H", "Rechercher / remplacer"}, {"Ctrl+M", "Carte mémoire"}, {"Ctrl+Maj+T", "Trier…"}, {"Ctrl+Maj+L", "Filtrer la colonne / effacer les filtres"}, {"F1", "Cette aide"},
                            {"Clic droit (cellule)", "Menu : insérer, dupliquer, taille du tableau, attributs…"}, {"Clic droit (en-tête)", "Afficher / masquer les colonnes"}});
             break;
         case 2: {
@@ -2833,6 +3042,8 @@ void helpWindow() {
             helpText("Ctrl+F ouvre la recherche, Ctrl+H la recherche et le remplacement. Options : respecter la casse, mot entier, expression régulière, colonne précise, et recherche dans les éléments repliés (valeurs initiales des tableaux et des DDT). Cliquez un résultat pour l'afficher : les parents se déplient. Remplacer tout s'annule d'un seul Ctrl+Z.");
             helpText("Dans la sélection : sélectionnez une plage (plusieurs lignes et/ou colonnes) puis Ctrl+F ou Ctrl+H — la case « Dans la sélection seulement » est cochée et la plage est figée (teintée en jaune pâle dans la grille), même quand le curseur saute d'un résultat à l'autre. « Reprendre la sélection actuelle » change de plage. Les éléments repliés d'une variable sélectionnée sont compris dans la plage.");
             helpText("Trier : petit triangle à droite de chaque en-tête de colonne (clic : croissant, puis décroissant), ou clic droit sur l'en-tête (trier toute la liste, seulement la sélection, tri personnalisé, revenir à l'ordre d'import), ou Édition › Trier… (Ctrl+Maj+T) pour trier sur 3 colonnes. Ordre naturel (E2 avant E10), nombres comparés comme des nombres, cellules vides en dernier, adresses par zone puis position réelle. Les éléments restent sous leur variable ; l'ordre change aussi dans le XSY exporté ; Ctrl+Z annule.");
+            helpText("Filtrer (comme le filtre automatique d'Excel) : petit entonnoir à gauche du triangle de tri dans chaque en-tête, clic droit › Filtrer…, ou Ctrl+Maj+L sur la colonne courante. Cochez les valeurs à garder (ex. Type = EBOOL et INT seulement ; « (Vides) » pour les cellules vides), et/ou posez jusqu'à deux conditions reliées par Et / Ou : contient, commence par (adresse commence par %I0.3), est supérieur ou égal à (adresse ≥ %MW100, comparée par zone et position), expression régulière, est vide…");
+            helpText("Les filtres de plusieurs colonnes se combinent (et avec la liste de gauche). Une colonne filtrée est soulignée en bleu, la barre d'état indique « Filtres : … · 120 / 667 variables » avec un bouton pour tout effacer (aussi Affichage › Effacer tous les filtres, ou Ctrl+Maj+L). Remplir vers le bas, copier, supprimer et Rechercher / remplacer ne touchent que les lignes affichées (case « Seulement les variables affichées », cochée d'office quand un filtre est actif). Aller à une variable masquée efface les filtres.");
             break;
         case 7:
             helpText("Fichier › Exporter le XSY… écrit un fichier UTF-8 avec fins de ligne Windows, identique à l'original pour tout ce qui n'a pas été modifié (vérifié octet par octet). Les variables modifiées sont réécrites dans le format de Control Expert.");
@@ -2867,6 +3078,10 @@ void globalShortcuts() {
     if (ImGui::IsKeyPressed(ImGuiKey_H, false)) openFind(true);
     if (ImGui::IsKeyPressed(ImGuiKey_M, false)) st.showMap = !st.showMap;
     if (io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_T, false)) openSortDialog(curColId());
+    if (io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_L, false) && !textActive) {   // comme Excel : filtres oui / non
+        if (st.sheet.activeColumnFilters() > 0) clearAllFilters();
+        else openFilterLater = curColId();
+    }
     if (!textActive && !st.editing) {
         if (ImGui::IsKeyPressed(ImGuiKey_Z, true)) cmdUndo();
         if (ImGui::IsKeyPressed(ImGuiKey_Y, true)) cmdRedo();
