@@ -58,6 +58,36 @@ struct CellExtra {
     long n = 0;               // rang dans une série étirée (N())
 };
 
+// ---- Dupliquer un groupe de variables : chaque nombre du nom, de l'adresse et du commentaire suit une règle.
+struct NumPart { size_t pos = 0, len = 0; long long value = 0; };
+std::vector<NumPart> splitNumbers(const std::string& s);   // suites de chiffres d'un texte
+
+struct PartRule {
+    enum Mode { Series, PerCopy, Keep, Formula, FollowName } mode = Series;   // FollowName : même nombre que dans le nom
+    long long step = 1;          // PerCopy : +step à chaque copie
+    std::string formula;         // Formula : variables K, I, M, N, R, V (voir groupFormulaHelp)
+};
+
+struct GroupDupOptions {
+    int copies = 1;
+    bool atEnd = false;                          // sinon : à la suite du groupe
+    std::vector<PartRule> nameRules, commentRules, addressRules;   // une règle par n° de nombre (de gauche à droite)
+    enum AddrMode { AddrNext, AddrRules, AddrSame, AddrEmpty } addressMode = AddrNext;
+};
+
+struct GroupDupRow {
+    uint64_t source = 0;
+    int copy = 0, index = 0;     // n° de copie (1..N), position dans le groupe (0..M-1)
+    std::string name, type, address, comment;
+    bool nameTaken = false, addressTaken = false;
+    std::string error;           // formule invalide…
+};
+
+// Adresse suivante selon la zone et le type : %MW10.15 → %MW11.0, %MW10 (DINT) → %MW12, %MD4 → %MD6, %I0.3.44 → %I0.3.45
+std::string nextAddress(const std::string& address, const std::string& type);
+std::string nextAddress(const std::string& address, long units);   // units : bits ou mots occupés par la variable précédente
+const char* groupFormulaHelp();
+
 enum class Filter { All, Arrays, DdtInstances, DfbInstances, Addressed, Errors };
 
 struct DuplicateOptions {
@@ -117,6 +147,10 @@ public:
     uint64_t insertVariable(int position, const std::string& name = "", const std::string& type = "INT");
     void deleteVariables(const std::vector<uint64_t>& ids);
     std::vector<uint64_t> duplicate(uint64_t id, const DuplicateOptions& o);
+    GroupDupOptions groupDefaults(const std::vector<uint64_t>& ids) const;
+    std::vector<GroupDupRow> groupPreview(const std::vector<uint64_t>& ids, const GroupDupOptions& o) const;
+    std::vector<uint64_t> groupDuplicate(const std::vector<uint64_t>& ids, const GroupDupOptions& o, std::string& err);
+    long storageUnits(const std::string& type, bool bits) const;   // taille en bits (zones bit) ou en mots
     std::vector<std::string> duplicatePreview(uint64_t id, const DuplicateOptions& o, std::vector<std::string>* addresses = nullptr,
                                               std::vector<std::string>* comments = nullptr, int* conflicts = nullptr) const;
     std::string resizeArray(uint64_t id, long lo, long hi, int newMode /*0 copie dernier, 1 vides, 2 étirer*/);

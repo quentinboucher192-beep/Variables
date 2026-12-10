@@ -410,6 +410,102 @@ static void testDuplicate() {
     CHECK_EQ(sh.doc.vars[3].address, std::string("%I0.2.4"));
 }
 
+static std::string groupXsy(const std::string& body) {
+    return "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<VariablesExchangeFile>\r\n\t<dataBlock>\r\n" + body +
+           "\t</dataBlock>\r\n</VariablesExchangeFile>\r\n";
+}
+static std::string var(const std::string& n, const std::string& t, const std::string& a, const std::string& c) {
+    std::string s = "\t\t<variables name=\"" + n + "\" typeName=\"" + t + "\"" + (a.empty() ? "" : " topologicalAddress=\"" + a + "\"") + ">\r\n";
+    if (!c.empty()) s += "\t\t\t<comment>" + c + "</comment>\r\n";
+    return s + "\t\t</variables>\r\n";
+}
+
+static void testGroupDuplicate() {
+    // le cas de la capture : AO_IN_E1 / AO_IN_E2 en %MW10.0 / %MW10.1
+    Sheet sh;
+    if (!loadSheet(sh, groupXsy(var("IN_E1", "INT", "", "") + var("AO_IN_E1", "INT", "%MW10.0", "Entrée analogique 1") +
+                               var("AO_IN_E2", "INT", "%MW10.1", "Entrée analogique 2") + var("APRES", "INT", "", "")))) return;
+    std::vector<uint64_t> ids{sh.doc.vars[1].id, sh.doc.vars[2].id};
+    GroupDupOptions o = sh.groupDefaults(ids);
+    o.copies = 8;
+    auto pv = sh.groupPreview(ids, o);
+    CHECK_EQ(pv.size(), (size_t)16);
+    CHECK_EQ(pv[0].name, std::string("AO_IN_E3"));
+    CHECK_EQ(pv[1].name, std::string("AO_IN_E4"));
+    CHECK_EQ(pv[15].name, std::string("AO_IN_E18"));
+    CHECK_EQ(pv[0].address, std::string("%MW10.2"));      // à la suite, bit par bit
+    CHECK_EQ(pv[13].address, std::string("%MW10.15"));
+    CHECK_EQ(pv[14].address, std::string("%MW11.0"));     // puis mot suivant
+    CHECK_EQ(pv[0].comment, std::string("Entrée analogique 3"));   // suit le nom
+    // règles par défaut pour %MWw.b : formules mot/bit préremplies, même résultat que « à la suite »
+    CHECK_EQ(o.addressRules.size(), (size_t)2);
+    CHECK_EQ(o.addressRules[0].formula, std::string("=10+ENT(R/16)"));
+    CHECK_EQ(o.addressRules[1].formula, std::string("=MOD(R;16)"));
+    o.addressMode = GroupDupOptions::AddrRules;
+    pv = sh.groupPreview(ids, o);
+    CHECK_EQ(pv[0].address, std::string("%MW10.2"));
+    CHECK_EQ(pv[14].address, std::string("%MW11.0"));
+    // adresses par formules : mot = 10 + ENT(R/16), bit = MOD(R;16), avec 3 bits par voie
+    o.addressRules = {PartRule{PartRule::Formula, 1, "=20+ENT(R*3/16)"}, PartRule{PartRule::Formula, 1, "=MOD(R*3;16)"}};
+    pv = sh.groupPreview(ids, o);
+    CHECK_EQ(pv[0].address, std::string("%MW20.6"));      // R = 2
+    CHECK_EQ(pv[4].address, std::string("%MW21.2"));      // R = 6 → 18 bits
+    // nom par formule : E0, E10, E20…
+    o.nameRules = {PartRule{PartRule::Formula, 1, "=V+10*K"}};
+    pv = sh.groupPreview(ids, o);
+    CHECK_EQ(pv[0].name, std::string("AO_IN_E11"));
+    CHECK_EQ(pv[1].name, std::string("AO_IN_E12"));
+    o.nameRules = {PartRule{PartRule::Formula, 1, "=V+K=V"}};   // comparaison : VRAI/FAUX refusé
+    pv = sh.groupPreview(ids, o);
+    CHECK(!pv[0].error.empty());
+    o.nameRules = {PartRule{PartRule::Formula, 1, "=1/0"}};
+    pv = sh.groupPreview(ids, o);
+    CHECK(!pv[0].error.empty());
+    // exécution : insérés à la suite du groupe, avant APRES
+    o = sh.groupDefaults(ids);
+    o.copies = 2;
+    std::string err;
+    auto made = sh.groupDuplicate(ids, o, err);
+    CHECK(err.empty());
+    CHECK_EQ(made.size(), (size_t)4);
+    CHECK_EQ(sh.doc.vars[3].name, std::string("AO_IN_E3"));
+    CHECK_EQ(sh.doc.vars[6].name, std::string("AO_IN_E6"));
+    CHECK_EQ(sh.doc.vars[6].address, std::string("%MW10.5"));
+    CHECK_EQ(sh.doc.vars[7].name, std::string("APRES"));
+    CHECK(sh.undo());
+    CHECK_EQ(sh.doc.vars.size(), (size_t)4);
+
+    // groupe d'une antenne : ANT13 → ANT14, « Antenne 13 » suit, S1/S2 restent, types conservés
+    Sheet a;
+    if (!loadSheet(a, groupXsy(var("DI_ANT13_FUITE_S1", "EBOOL", "%I0.3.44", "Fuite seuil 1 Antenne 13") +
+                              var("DI_ANT13_FUITE_S2", "EBOOL", "%I0.3.45", "Fuite seuil 2 Antenne 13") +
+                              var("AI_ANT13_PDT", "INT", "%IW0.10.2", "Pression Antenne 13") +
+                              var("CPT_ANT13", "DINT", "%MW100", "Compteur Antenne 13")))) return;
+    std::vector<uint64_t> g;
+    for (auto& v : a.doc.vars) g.push_back(v.id);
+    GroupDupOptions oa = a.groupDefaults(g);
+    oa.copies = 2;
+    auto pa = a.groupPreview(g, oa);
+    CHECK_EQ(pa[0].name, std::string("DI_ANT14_FUITE_S1"));
+    CHECK_EQ(pa[1].name, std::string("DI_ANT14_FUITE_S2"));
+    CHECK_EQ(pa[1].comment, std::string("Fuite seuil 2 Antenne 14"));
+    CHECK_EQ(pa[0].address, std::string("%I0.3.46"));
+    CHECK_EQ(pa[2].address, std::string("%IW0.10.3"));
+    CHECK_EQ(pa[3].address, std::string("%MW102"));        // DINT : 2 mots
+    CHECK_EQ(pa[7].address, std::string("%MW104"));
+    CHECK_EQ(pa[6].name, std::string("AI_ANT15_PDT"));
+    CHECK_EQ(pa[6].type, std::string("INT"));
+    CHECK(!pa[0].nameTaken);
+    // une variable seule : le dernier nombre change
+    GroupDupOptions o1 = a.groupDefaults({a.doc.vars[0].id});
+    auto p1 = a.groupPreview({a.doc.vars[0].id}, o1);
+    CHECK_EQ(p1[0].name, std::string("DI_ANT13_FUITE_S2"));
+    CHECK(p1[0].nameTaken);                                // existe déjà : signalé
+    CHECK_EQ(nextAddress("%MD4", "REAL"), std::string("%MD6"));
+    CHECK_EQ(nextAddress("%M1000", "ARRAY[0..159] OF EBOOL"), std::string("%M1160"));
+    CHECK_EQ(nextAddress("%I0.11.2.ERR", "BOOL"), std::string("%I0.11.3.ERR"));
+}
+
 int main(int argc, char** argv) {
     std::string path = argc > 1 ? argv[1] : "tests/fixtures/variables.XSY";
     testRoundtripSmall();
@@ -423,6 +519,7 @@ int main(int argc, char** argv) {
     testDdtChildren();
     testFormulaCellsAndFillDown();
     testElementComments();
+    testGroupDuplicate();
     testClipboard();
     testFindReplace();
     testValidation();

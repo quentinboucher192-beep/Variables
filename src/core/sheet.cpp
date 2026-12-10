@@ -620,7 +620,8 @@ void Sheet::applyFill(int r0, int r1, const std::vector<int>& colIds, int rTarge
         int pos = doc.indexOf(src.back().var) + 1;
         auto nameSeries = std::find_if(series.begin(), series.end(), [](const ColSeries& s) { return s.col == COL_NAME; });
         for (int k = 0; k < count; ++k) {
-            Variable nv = *lastV;
+            const Variable* sv = doc.find(src[k % m].var);   // le groupe se répète : chaque copie garde le type de sa ligne
+            Variable nv = sv ? *sv : *lastV;
             nv.raw.clear();
             std::string nm = nameSeries != series.end() && k < (int)nameSeries->values.size() ? nameSeries->values[k] : lastV->name + "_" + std::to_string(k + 1);
             nv.name = doc.uniqueName(nm);
@@ -738,6 +739,344 @@ std::vector<uint64_t> Sheet::duplicate(uint64_t id, const DuplicateOptions& o) {
     rebuildRows();
     validate();
     return out;
+}
+
+// ------------------------------------------------------------------ dupliquer un groupe
+
+std::vector<NumPart> splitNumbers(const std::string& s) {
+    std::vector<NumPart> out;
+    size_t i = 0;
+    while (i < s.size()) {
+        if (!std::isdigit((unsigned char)s[i])) { ++i; continue; }
+        size_t j = i;
+        while (j < s.size() && std::isdigit((unsigned char)s[j])) ++j;
+        if (j - i <= 18) out.push_back({i, j - i, std::stoll(s.substr(i, j - i))});
+        i = j;
+    }
+    return out;
+}
+
+const char* groupFormulaHelp() {
+    return "K = n° de copie (1…N) · I = position dans le groupe (0…M-1) · M = nombre de lignes du groupe · "
+           "N = nombre de copies · R = K×M+I (rang global, l'original vaut 0…M-1) · V = valeur d'origine de ce nombre. "
+           "Ex. bit : =MOD(R;16) · mot : =10+ENT(R/16) · nom : =V+2*K";
+}
+
+// remplace les variables K, I, M, N, R, V (hors guillemets) par leur valeur
+static std::string substituteVars(const std::string& f, const std::map<char, long long>& vars) {
+    std::string out;
+    bool inStr = false;
+    size_t i = 0;
+    while (i < f.size()) {
+        char c = f[i];
+        if (c == '"') { inStr = !inStr; out += c; ++i; continue; }
+        if (!inStr && (std::isalpha((unsigned char)c) || c == '_')) {
+            size_t j = i;
+            while (j < f.size() && (std::isalnum((unsigned char)f[j]) || f[j] == '_' || f[j] == '$')) ++j;
+            std::string id = f.substr(i, j - i);
+            size_t k = j;
+            while (k < f.size() && f[k] == ' ') ++k;
+            bool call = k < f.size() && f[k] == '(';
+            if (id.size() == 1 && !call) {
+                auto it = vars.find((char)std::toupper((unsigned char)id[0]));
+                if (it != vars.end()) {
+                    out += it->second < 0 ? "(" + std::to_string(it->second) + ")" : std::to_string(it->second);
+                    i = j;
+                    continue;
+                }
+            }
+            out += id;
+            i = j;
+            continue;
+        }
+        out += c;
+        ++i;
+    }
+    return out;
+}
+
+static bool evalGroupFormula(const std::string& formula, const std::map<char, long long>& vars, std::string& result, std::string& err) {
+    std::string f = trim(formula);
+    if (f.empty()) { err = "formule vide"; return false; }
+    if (f[0] != '=') f = "=" + f;
+    f = substituteVars(f, vars);
+    FormulaHost h;
+    EvalContext ctx;
+    std::string internal;
+    if (!formulaToInternal(f, h, internal, err)) return false;
+    Value v = formulaEval(internal, h, ctx);
+    if (v.kind == Value::Err) { err = v.str; return false; }
+    if (v.kind == Value::Num) { result = std::to_string((long long)std::llround(v.num)); return true; }
+    if (v.kind == Value::Bool || v.kind == Value::Empty) {
+        err = "le résultat doit être un nombre (« " + v.toString() + " » : formule mal fermée ou comparaison ?)";
+        return false;
+    }
+    result = v.toString();
+    return true;
+}
+
+static std::string formatPart(long long v, const NumPart& orig) {
+    std::string n = std::to_string(v < 0 ? -v : v);
+    bool padded = orig.len > std::to_string(orig.value).size();   // zéros en tête dans l'original (E01)
+    while (padded && n.size() < orig.len) n.insert(n.begin(), '0');
+    return (v < 0 ? "-" : "") + n;
+}
+
+// Applique les règles aux nombres d'un texte. nameMap : valeur d'origine -> nouvelle valeur des nombres du nom (FollowName).
+static std::string applyPartRules(const std::string& text, const std::vector<PartRule>& rules, const std::vector<long long>& spans,
+                                  std::map<char, long long> vars, const std::map<long long, std::string>* nameMap, std::string& err,
+                                  PartRule::Mode fallback) {
+    auto parts = splitNumbers(text);
+    std::string out;
+    size_t last = 0;
+    for (size_t p = 0; p < parts.size(); ++p) {
+        const NumPart& np = parts[p];
+        PartRule r;
+        r.mode = fallback;
+        if (p < rules.size()) r = rules[p];
+        long long K = vars['K'], V = np.value;
+        std::string rep;
+        switch (r.mode) {
+            case PartRule::Keep: rep = text.substr(np.pos, np.len); break;
+            case PartRule::Series: rep = formatPart(V + (p < spans.size() ? spans[p] : 1) * K, np); break;
+            case PartRule::PerCopy: rep = formatPart(V + r.step * K, np); break;
+            case PartRule::FollowName: {
+                auto it = nameMap ? nameMap->find(V) : (std::map<long long, std::string>::const_iterator{});
+                if (nameMap && it != nameMap->end()) {
+                    long long nv = std::atoll(it->second.c_str());
+                    rep = formatPart(nv, np);
+                } else rep = text.substr(np.pos, np.len);
+                break;
+            }
+            case PartRule::Formula: {
+                vars['V'] = V;
+                std::string e;
+                if (!evalGroupFormula(r.formula, vars, rep, e)) { err = "nombre " + std::to_string(p + 1) + " : " + e; rep = text.substr(np.pos, np.len); }
+                else if (!rep.empty() && (std::isdigit((unsigned char)rep[0]) || rep[0] == '-')) {
+                    char* end = nullptr;
+                    long long x = std::strtoll(rep.c_str(), &end, 10);
+                    if (end && !*end) rep = formatPart(x, np);
+                }
+                break;
+            }
+        }
+        out += text.substr(last, np.pos - last) + rep;
+        last = np.pos + np.len;
+    }
+    return out + text.substr(last);
+}
+
+long Sheet::storageUnits(const std::string& type, bool bits) const {
+    TypeInfo t = parseType(type);
+    if (t.kind == TypeInfo::Array) return std::max<long>(1, t.count()) * storageUnits(t.elemType, bits);
+    if (bits) return 1;
+    if (t.kind == TypeInfo::Elementary) {
+        std::string u = toUpper(t.name);
+        if (u == "DINT" || u == "UDINT" || u == "DWORD" || u == "REAL" || u == "TIME" || u == "DATE" || u == "TOD" || u == "TIME_OF_DAY") return 2;
+        if (u == "DT" || u == "DATE_AND_TIME" || u == "LREAL" || u == "LINT" || u == "ULINT" || u == "LWORD") return 4;
+        if (u.rfind("STRING", 0) == 0) return ((t.stringLen > 0 ? t.stringLen : 16) + 1) / 2;
+        return 1;
+    }
+    auto it = doc.ddts.find(toUpper(t.name));
+    if (it != doc.ddts.end()) {
+        long w = 0;
+        for (auto& f : it->second.fields) w += storageUnits(f.type, false);
+        return std::max<long>(1, w);
+    }
+    return 1;
+}
+
+// zone d'une adresse : clé de famille, et si elle se compte en bits
+static std::string addressFamily(const std::string& a, bool& bits) {
+    static const std::regex mwBit("^%([MK])W(\\d+)\\.(\\d+)$", std::regex::icase);
+    static const std::regex mem("^%([MKS])([WDF]?)(\\d+)$", std::regex::icase);
+    std::smatch m;
+    if (std::regex_match(a, m, mwBit)) { bits = true; return "%" + toUpper(m[1].str()) + "W.bit"; }
+    if (std::regex_match(a, m, mem)) { bits = m[2].str().empty(); return "%" + toUpper(m[1].str()) + toUpper(m[2].str()); }
+    bits = true;   // adresse topologique : une voie par variable
+    std::string base = a;
+    size_t e = toUpper(base).rfind(".ERR");
+    if (e != std::string::npos && e + 4 == base.size()) base = base.substr(0, e);
+    size_t d = base.rfind('.');
+    return toUpper(d == std::string::npos ? base : base.substr(0, d + 1));
+}
+
+std::string nextAddress(const std::string& a, long units) {
+    static const std::regex mwBit("^(%[MK]W)(\\d+)\\.(\\d+)$", std::regex::icase);
+    static const std::regex mem("^(%[MKS][WDF]?)(\\d+)$", std::regex::icase);
+    std::smatch m;
+    if (units < 1) units = 1;
+    if (std::regex_match(a, m, mwBit)) {
+        long long w = std::stoll(m[2].str()), b = std::stoll(m[3].str()) + units;
+        w += b / 16;
+        b %= 16;
+        return m[1].str() + std::to_string(w) + "." + std::to_string(b);
+    }
+    if (std::regex_match(a, m, mem)) {
+        std::string z = toUpper(m[1].str());
+        long step = units;
+        if (z.size() == 3 && (z[2] == 'D' || z[2] == 'F')) step = std::max<long>(2, (units + 1) / 2 * 2);
+        return m[1].str() + std::to_string(std::stoll(m[2].str()) + step);
+    }
+    std::string base = a, suffix;
+    size_t e = toUpper(base).rfind(".ERR");
+    if (e != std::string::npos && e + 4 == base.size()) { suffix = base.substr(e); base = base.substr(0, e); }
+    bool found = false;
+    std::string r = incrementLastNumber(base, 1, &found);
+    return found ? r + suffix : a;
+}
+
+std::string nextAddress(const std::string& address, const std::string& type) {
+    Sheet empty;
+    bool bits = false;
+    addressFamily(address, bits);
+    return nextAddress(address, empty.storageUnits(type, bits));
+}
+
+static std::vector<const Variable*> groupVars(const Document& doc, const std::vector<uint64_t>& ids) {
+    std::vector<const Variable*> g;
+    for (auto id : ids) if (const Variable* v = doc.find(id)) if (std::find(g.begin(), g.end(), v) == g.end()) g.push_back(v);
+    std::sort(g.begin(), g.end(), [&](const Variable* a, const Variable* b) { return doc.indexOf(a->id) < doc.indexOf(b->id); });
+    return g;
+}
+
+GroupDupOptions Sheet::groupDefaults(const std::vector<uint64_t>& ids) const {
+    GroupDupOptions o;
+    auto g = groupVars(doc, ids);
+    size_t nName = 0, nCom = 0, nAddr = 0;
+    for (auto* v : g) {
+        nName = std::max(nName, splitNumbers(v->name).size());
+        nCom = std::max(nCom, splitNumbers(v->comment).size());
+        nAddr = std::max(nAddr, splitNumbers(v->address).size());
+    }
+    // nom : un seul nombre change (le dernier pour une variable seule, le premier pour un groupe : ANT13 → ANT14)
+    o.nameRules.assign(nName, PartRule{PartRule::Keep, 1, ""});
+    if (nName) o.nameRules[g.size() == 1 ? nName - 1 : 0].mode = PartRule::Series;
+    o.commentRules.assign(nCom, PartRule{PartRule::FollowName, 1, ""});   // « Antenne 13 » suit ANT13
+    o.addressRules.assign(nAddr, PartRule{PartRule::Series, 1, ""});
+    // bits de mots (%MW10.0, %MW10.1…) : formules mot/bit prêtes à l'emploi, qui passent au mot suivant après le bit 15
+    if (nAddr == 2 && !g.empty()) {
+        bool allBits = true;
+        for (auto* v : g) {
+            auto ps = splitNumbers(v->address);
+            std::string up = toUpper(v->address);
+            if (ps.size() != 2 || up.rfind("%MW", 0) != 0 || ps[0].pos != 3 || ps[1].pos != ps[0].pos + ps[0].len + 1 || ps[1].pos + ps[1].len != up.size())
+                allBits = false;
+        }
+        if (allBits) {
+            auto ps = splitNumbers(g.front()->address);
+            std::string w = std::to_string(ps[0].value), b = std::to_string(ps[1].value);
+            std::string r = ps[1].value ? "(" + b + "+R)" : "R";
+            o.addressRules[0] = PartRule{PartRule::Formula, 1, "=" + w + "+ENT(" + r + "/16)"};
+            o.addressRules[1] = PartRule{PartRule::Formula, 1, "=MOD(" + (ps[1].value ? b + "+R" : std::string("R")) + ";16)"};
+        }
+    }
+    return o;
+}
+
+std::vector<GroupDupRow> Sheet::groupPreview(const std::vector<uint64_t>& ids, const GroupDupOptions& o) const {
+    std::vector<GroupDupRow> out;
+    auto g = groupVars(doc, ids);
+    if (g.empty() || o.copies < 1) return out;
+    long long M = (long long)g.size();
+    // amplitude de chaque nombre dans le groupe (E1, E2 → 2 : la copie suivante donne E3, E4)
+    auto spansOf = [&](auto get) {
+        std::vector<long long> lo, hi;
+        for (auto* v : g) {
+            auto parts = splitNumbers(get(*v));
+            for (size_t p = 0; p < parts.size(); ++p) {
+                if (p >= lo.size()) { lo.push_back(parts[p].value); hi.push_back(parts[p].value); }
+                lo[p] = std::min(lo[p], parts[p].value);
+                hi[p] = std::max(hi[p], parts[p].value);
+            }
+        }
+        std::vector<long long> sp(lo.size());
+        for (size_t p = 0; p < lo.size(); ++p) sp[p] = hi[p] - lo[p] + 1;
+        return sp;
+    };
+    auto spName = spansOf([](const Variable& v) { return v.name; });
+    auto spCom = spansOf([](const Variable& v) { return v.comment; });
+    auto spAddr = spansOf([](const Variable& v) { return v.address; });
+
+    // adresses « à la suite » : par zone, on repart de la dernière adresse du groupe
+    struct Cursor { std::string addr; long units; };
+    std::map<std::string, Cursor> cursors;
+    for (auto* v : g) {
+        if (v->address.empty()) continue;
+        bool bits = false;
+        std::string fam = addressFamily(v->address, bits);
+        cursors[fam] = {v->address, storageUnits(v->type, bits)};
+    }
+    std::set<std::string> names, addrs;
+    for (auto& v : doc.vars) { names.insert(toUpper(v.name)); if (!v.address.empty()) addrs.insert(toUpper(v.address)); }
+
+    for (long long K = 1; K <= o.copies; ++K) {
+        for (long long I = 0; I < M; ++I) {
+            const Variable& v = *g[I];
+            GroupDupRow r;
+            r.source = v.id;
+            r.copy = (int)K;
+            r.index = (int)I;
+            r.type = v.type;
+            std::map<char, long long> vars{{'K', K}, {'I', I}, {'M', M}, {'N', o.copies}, {'R', K * M + I}, {'V', 0}};
+            std::string err;
+            r.name = applyPartRules(v.name, o.nameRules, spName, vars, nullptr, err, PartRule::Keep);
+            // correspondance des nombres du nom (avant → après) pour les règles « comme le nom »
+            std::map<long long, std::string> nameMap;
+            {
+                auto before = splitNumbers(v.name), after = splitNumbers(r.name);
+                if (before.size() == after.size())
+                    for (size_t p = 0; p < before.size(); ++p)
+                        if (before[p].value != after[p].value && !nameMap.count(before[p].value)) nameMap[before[p].value] = std::to_string(after[p].value);
+            }
+            r.comment = applyPartRules(v.comment, o.commentRules, spCom, vars, &nameMap, err, PartRule::FollowName);
+            switch (o.addressMode) {
+                case GroupDupOptions::AddrSame: r.address = v.address; break;
+                case GroupDupOptions::AddrEmpty: break;
+                case GroupDupOptions::AddrRules: r.address = applyPartRules(v.address, o.addressRules, spAddr, vars, &nameMap, err, PartRule::Series); break;
+                case GroupDupOptions::AddrNext:
+                    if (!v.address.empty()) {
+                        bool bits = false;
+                        std::string fam = addressFamily(v.address, bits);
+                        Cursor& c = cursors[fam];
+                        r.address = nextAddress(c.addr, c.units);
+                        c = {r.address, storageUnits(v.type, bits)};
+                    }
+                    break;
+            }
+            r.error = err;
+            r.nameTaken = !names.insert(toUpper(r.name)).second;
+            if (!r.address.empty()) r.addressTaken = !addrs.insert(toUpper(r.address)).second;
+            out.push_back(r);
+        }
+    }
+    return out;
+}
+
+std::vector<uint64_t> Sheet::groupDuplicate(const std::vector<uint64_t>& ids, const GroupDupOptions& o, std::string& err) {
+    std::vector<uint64_t> made;
+    auto rows = groupPreview(ids, o);
+    for (auto& r : rows) if (!r.error.empty()) { err = r.name + " : " + r.error; return made; }
+    auto g = groupVars(doc, ids);
+    if (g.empty()) { err = "aucune variable sélectionnée"; return made; }
+    checkpoint("Dupliquer le groupe");
+    int pos = o.atEnd ? (int)doc.vars.size() : doc.indexOf(g.back()->id) + 1;
+    for (auto& r : rows) {
+        const Variable* src = doc.find(r.source);
+        if (!src) continue;
+        Variable nv = *src;
+        nv.raw.clear();
+        nv.dirty = true;
+        nv.name = r.nameTaken ? doc.uniqueName(r.name) : r.name;
+        nv.address = r.address;
+        nv.comment = r.comment;
+        nv.hasComment = !nv.comment.empty();
+        made.push_back(doc.add(nv, pos++).id);
+    }
+    modified = true;
+    rebuildRows();
+    validate();
+    return made;
 }
 
 static long firstIndexOf(const std::string& path, std::string& rest) {

@@ -51,6 +51,8 @@ struct Pos { int row = 0, col = 0; };   // col = index dans les colonnes visible
 
 enum class Pending { None, Open, New, Quit, OpenRecent, PasteXsyHome };
 
+struct RuleUI { int mode = 0; int step = 1; char formula[256] = {0}; };
+
 struct State {
     bool hasSheet = false;
     Sheet sheet;
@@ -97,12 +99,11 @@ struct State {
     Pending pending = Pending::None;
     std::string pendingPath;
     bool quitOk = false;
-    // dialogue « dupliquer × N »
-    uint64_t dupVar = 0;
-    int dupCount = 4;
-    char dupPattern[256] = {0}, dupComment[512] = {0};
-    int dupStart = 1, dupStep = 1, dupAddr = 0;
-    bool dupAttrs = true;
+    // dialogue « dupliquer le groupe × N »
+    std::vector<uint64_t> grpIds;
+    int grpCopies = 4, grpAddr = 0;
+    bool grpAtEnd = false;
+    std::vector<RuleUI> grpName, grpComment, grpAddress;
     // taille du tableau
     uint64_t sizeVar = 0;
     int sizeLo = 1, sizeHi = 1, sizeMode = 0;
@@ -548,45 +549,65 @@ void cmdDeleteRows() {
     afterChange();
 }
 
-void cmdDuplicate() {
-    std::vector<uint64_t> ids;
-    for (int i = selR0(); i <= selR1(); ++i)
-        if (st.sheet.rows[i].key.path.empty()) ids.push_back(st.sheet.rows[i].key.var);
-    if (ids.empty()) { toast("Sélectionnez des variables (pas des éléments).", true); return; }
-    st.sheet.checkpoint("Dupliquer");
-    uint64_t last = 0;
-    for (auto it = ids.rbegin(); it != ids.rend(); ++it) {
-        DuplicateOptions o;
-        o.count = 1;
-        auto made = st.sheet.duplicate(*it, o);
-        if (!made.empty() && !last) last = made.back();
+std::vector<RuleUI> toUi(const std::vector<PartRule>& rules) {
+    std::vector<RuleUI> out(rules.size());
+    for (size_t i = 0; i < rules.size(); ++i) {
+        out[i].mode = (int)rules[i].mode;
+        out[i].step = (int)rules[i].step;
+        std::snprintf(out[i].formula, sizeof out[i].formula, "%s", rules[i].formula.empty() ? "=V+K" : rules[i].formula.c_str());
     }
+    return out;
+}
+
+std::vector<PartRule> fromUi(const std::vector<RuleUI>& ui) {
+    std::vector<PartRule> out(ui.size());
+    for (size_t i = 0; i < ui.size(); ++i) {
+        out[i].mode = (PartRule::Mode)ui[i].mode;
+        out[i].step = ui[i].step;
+        out[i].formula = ui[i].formula;
+    }
+    return out;
+}
+
+GroupDupOptions groupOptionsFromUi() {
+    GroupDupOptions o;
+    o.copies = st.grpCopies;
+    o.atEnd = st.grpAtEnd;
+    o.nameRules = fromUi(st.grpName);
+    o.commentRules = fromUi(st.grpComment);
+    o.addressRules = fromUi(st.grpAddress);
+    o.addressMode = (GroupDupOptions::AddrMode)st.grpAddr;
+    return o;
+}
+
+// Ctrl+D : une copie du bloc sélectionné, placée juste en dessous (numéros continués)
+void cmdDuplicate() {
+    auto ids = selectedVarIds();
+    if (ids.empty()) { toast("Sélectionnez des variables.", true); return; }
+    GroupDupOptions o = st.sheet.groupDefaults(ids);
+    o.copies = 1;
+    std::string err;
+    auto made = st.sheet.groupDuplicate(ids, o, err);
+    if (!err.empty()) { toast(err, true); return; }
     afterChange();
-    toast(std::to_string(ids.size()) + " variable(s) dupliquée(s).");
+    if (!made.empty()) {
+        int r0 = st.sheet.rowOf(RowKey{made.front(), ""}), r1 = st.sheet.rowOf(RowKey{made.back(), ""});
+        if (r0 >= 0 && r1 >= 0) { st.anchor = {r0, 0}; st.cur = {r1, 0}; st.scrollToRow = r1; }
+    }
+    toast(std::to_string(made.size()) + " variable(s) dupliquée(s).");
 }
 
 void openDupDialog() {
-    const Row* r = curRow();
-    if (!r) return;
-    const Variable* v = st.sheet.doc.find(r->key.var);
-    if (!v) return;
-    st.dupVar = v->id;
-    // motif proposé : le dernier nombre du nom devient {n:00…}
-    size_t p, l;
-    long long num;
-    std::string pat = v->name;
-    if (lastNumber(v->name, p, l, num)) {
-        pat = v->name.substr(0, p) + "{n" + (v->name[p] == '0' || l > 1 ? ":" + std::string(l, '0') : "") + "}" + v->name.substr(p + l);
-        st.dupStart = (int)num + 1;
-    } else { pat += "_{n}"; st.dupStart = 1; }
-    std::snprintf(st.dupPattern, sizeof st.dupPattern, "%s", pat.c_str());
-    std::string cp = v->comment;
-    if (lastNumber(v->comment, p, l, num)) cp = v->comment.substr(0, p) + "{n}" + v->comment.substr(p + l);
-    std::snprintf(st.dupComment, sizeof st.dupComment, "%s", cp.c_str());
-    st.dupStep = 1;
-    st.dupCount = 4;
-    st.dupAddr = 0;
-    st.dupAttrs = true;
+    auto ids = selectedVarIds();
+    if (ids.empty()) { toast("Sélectionnez une ou plusieurs variables.", true); return; }
+    st.grpIds = ids;
+    GroupDupOptions o = st.sheet.groupDefaults(ids);
+    st.grpCopies = 4;
+    st.grpAtEnd = false;
+    st.grpAddr = (int)o.addressMode;
+    st.grpName = toUi(o.nameRules);
+    st.grpComment = toUi(o.commentRules);
+    st.grpAddress = toUi(o.addressRules);
     st.openDup = true;
 }
 
@@ -724,8 +745,9 @@ void contextMenuItems() {
     if (menuItem(isElem ? "Insérer un élément en dessous" : "Insérer une ligne en dessous", nullptr, false, isVar || isElem)) cmdInsertRow(false);
     if (menuItem("Insérer une colonne de travail")) { st.sheet.addWorkColumn(); toast("Colonne de travail ajoutée (non exportée)."); }
     ImGui::Separator();
-    if (menuItem("Dupliquer", "Ctrl+D", false, isVar)) cmdDuplicate();
-    if (menuItem("Dupliquer × N…", "Ctrl+Maj+D", false, isVar)) openDupDialog();
+    bool multi = selR0() != selR1();
+    if (menuItem(multi ? "Dupliquer le groupe" : "Dupliquer", "Ctrl+D", false, isVar || multi)) cmdDuplicate();
+    if (menuItem(multi ? "Dupliquer le groupe × N…" : "Dupliquer × N…", "Ctrl+Maj+D", false, isVar || multi)) openDupDialog();
     ImGui::Separator();
     if (menuItem("Changer la taille du tableau…", nullptr, false, arr1)) openSizeDialog();
     if (menuItem("Convertir en tableau…", nullptr, false, isVar && v && t.kind != TypeInfo::Array)) { st.sizeVar = v->id; st.sizeLo = 1; st.sizeHi = 10; st.openConvert = true; }
@@ -1487,10 +1509,19 @@ void editorScreen() {
 
 // ------------------------------------------------------------------ dialogues
 
-bool beginModal(const char* name, bool& flag, float width) {
+bool beginModal(const char* name, bool& flag, float width, bool fitHeight = false) {
     if (flag) { ImGui::OpenPopup(name); flag = false; }
-    ImGui::SetNextWindowSize(ImVec2(width * S, 0), ImGuiCond_Appearing);
-    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (fitHeight) {   // la hauteur suit le contenu (sections qui apparaissent), sans dépasser l'écran
+        ImVec2 vp = ImGui::GetMainViewport()->Size;
+        ImGui::SetNextWindowSizeConstraints(ImVec2(width * S, 0), ImVec2(width * S, vp.y * 0.94f));
+        ImGui::SetNextWindowSize(ImVec2(width * S, 0), ImGuiCond_Always);
+        // ancré en haut : il ne grandit que vers le bas, les champs ne bougent pas pendant la saisie
+        ImGui::SetNextWindowPos(ImVec2(ImGui::GetMainViewport()->GetCenter().x, ImGui::GetMainViewport()->Pos.y + vp.y * 0.03f),
+                                ImGuiCond_Appearing, ImVec2(0.5f, 0.0f));
+    } else {
+        ImGui::SetNextWindowSize(ImVec2(width * S, 0), ImGuiCond_Appearing);
+        ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    }
     ImGui::PushStyleColor(ImGuiCol_Text, v4(C_WHITE));   // titre blanc sur bandeau marine
     bool open = ImGui::BeginPopupModal(name, nullptr, ImGuiWindowFlags_NoSavedSettings);
     ImGui::PopStyleColor();
@@ -1505,65 +1536,178 @@ void labelCol(const char* l) {
 
 void dialogs() {
     Sheet& sh = st.sheet;
-    // ----- dupliquer × N
-    if (beginModal("Dupliquer × N", st.openDup, 640)) {
-        const Variable* v = sh.doc.find(st.dupVar);
-        if (!v) { ImGui::CloseCurrentPopup(); ImGui::EndPopup(); }
+    // ----- dupliquer le groupe × N
+    if (beginModal("Dupliquer le groupe × N", st.openDup, 1000, true)) {
+        std::vector<const Variable*> g;
+        for (auto id : st.grpIds) if (const Variable* v = sh.doc.find(id)) g.push_back(v);
+        std::sort(g.begin(), g.end(), [&](const Variable* a, const Variable* b) { return sh.doc.indexOf(a->id) < sh.doc.indexOf(b->id); });
+        if (g.empty()) { ImGui::CloseCurrentPopup(); ImGui::EndPopup(); }
         else {
-            ImGui::Text("Modèle : ");
+            std::string names;
+            for (size_t i = 0; i < g.size() && i < 6; ++i) names += (i ? ", " : "") + g[i]->name;
+            if (g.size() > 6) names += ", …";
+            ImGui::Text("Groupe : %d variable(s)", (int)g.size());
             ImGui::SameLine();
-            ImGui::PushFont(fBold); ImGui::TextUnformatted(v->name.c_str()); ImGui::PopFont();
+            ImGui::PushFont(fMono); ImGui::TextUnformatted(names.c_str()); ImGui::PopFont();
+            labelCol("Nombre de copies");
+            ImGui::SetNextItemWidth(120 * S);
+            ImGui::InputInt("##cnt", &st.grpCopies);
+            st.grpCopies = std::clamp(st.grpCopies, 1, 5000);
+            ImGui::SameLine(0, 30 * S);
+            if (ImGui::RadioButton("à la suite du groupe", !st.grpAtEnd)) st.grpAtEnd = false;
             ImGui::SameLine();
-            textDim("(%s%s%s)", v->type.c_str(), v->address.empty() ? "" : ", ", v->address.c_str());
-            labelCol("Nombre de copies"); ImGui::SetNextItemWidth(100 * S); ImGui::InputInt("##cnt", &st.dupCount); st.dupCount = std::clamp(st.dupCount, 1, 10000);
-            labelCol("Nom (motif)"); ImGui::SetNextItemWidth(-1); ImGui::InputText("##pat", st.dupPattern, sizeof st.dupPattern);
-            labelCol("{n} : début / pas"); ImGui::SetNextItemWidth(100 * S); ImGui::InputInt("##st", &st.dupStart); ImGui::SameLine(); ImGui::SetNextItemWidth(100 * S); ImGui::InputInt("##sp", &st.dupStep);
-            labelCol("Adresse"); ImGui::SetNextItemWidth(260 * S);
-            const char* am[] = {"+1 sur le dernier champ", "Identique", "Vide"};
-            ImGui::Combo("##am", &st.dupAddr, am, 3);
-            labelCol("Commentaire (motif)"); ImGui::SetNextItemWidth(-1); ImGui::InputText("##cm", st.dupComment, sizeof st.dupComment);
-            ImGui::Checkbox("Copier les attributs (TimeStampSource…)", &st.dupAttrs);
-            textDim("Motifs : {n} = numéro, {n:00} = numéro sur 2 chiffres.");
-            DuplicateOptions o;
-            o.count = st.dupCount; o.namePattern = st.dupPattern; o.start = st.dupStart; o.step = st.dupStep; o.addressMode = st.dupAddr;
-            o.commentPattern = st.dupComment; o.copyAttributes = st.dupAttrs;
-            std::vector<std::string> ad, cm;
-            int conflicts = 0;
-            auto names = sh.duplicatePreview(st.dupVar, o, &ad, &cm, &conflicts);
+            if (ImGui::RadioButton("en fin de liste", st.grpAtEnd)) st.grpAtEnd = true;
+
+            // découpage : chaque nombre du texte reçoit une règle
+            auto partsEditor = [&](const char* id, const char* title, std::vector<RuleUI>& rules, std::function<std::string(const Variable&)> get, bool follow) {
+                ImGui::PushID(id);
+                // modèle : texte de la 1re ligne avec les nombres repérés ‹1›, ‹2›…
+                std::string model;
+                for (auto* v : g) { std::string t = get(*v); if (!splitNumbers(t).empty()) { model = t; break; } }
+                if (model.empty() && !g.empty()) model = get(*g.front());
+                std::string shown;
+                size_t last = 0;
+                auto parts = splitNumbers(model);
+                for (size_t p = 0; p < parts.size(); ++p) {
+                    shown += model.substr(last, parts[p].pos - last) + "‹" + std::to_string(p + 1) + ":" + model.substr(parts[p].pos, parts[p].len) + "›";
+                    last = parts[p].pos + parts[p].len;
+                }
+                shown += model.substr(last);
+                ImGui::PushFont(fBold); ImGui::TextUnformatted(title); ImGui::PopFont();
+                ImGui::SameLine(190 * S);
+                ImGui::PushFont(fMono); ImGui::TextUnformatted(shown.empty() ? "(vide)" : shown.c_str()); ImGui::PopFont();
+                if (rules.empty()) { textDim("    aucun nombre : texte recopié tel quel."); ImGui::PopID(); return; }
+                const char* modes[] = {"Suite (continue le groupe)", "+ pas à chaque copie", "Identique", "Formule", "Comme le nom"};
+                int nModes = follow ? 5 : 4;
+                for (size_t p = 0; p < rules.size(); ++p) {
+                    ImGui::PushID((int)p);
+                    // valeurs de ce nombre dans le groupe
+                    std::string vals;
+                    std::set<long long> seen;
+                    for (auto* v : g) {
+                        auto ps = splitNumbers(get(*v));
+                        if (p < ps.size() && seen.insert(ps[p].value).second && seen.size() <= 5) vals += (vals.empty() ? "" : ", ") + std::to_string(ps[p].value);
+                    }
+                    if (seen.size() > 5) vals += ", …";
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::Text("      nombre ‹%d›", (int)p + 1);
+                    ImGui::SameLine(190 * S);
+                    ImGui::PushFont(fMono); ImGui::Text("%-14s", vals.c_str()); ImGui::PopFont();
+                    ImGui::SameLine(330 * S);
+                    ImGui::SetNextItemWidth(230 * S);
+                    if (rules[p].mode >= nModes) rules[p].mode = 0;
+                    ImGui::Combo("##m", &rules[p].mode, modes, nModes);
+                    if (rules[p].mode == PartRule::PerCopy) {
+                        ImGui::SameLine();
+                        ImGui::SetNextItemWidth(110 * S);
+                        ImGui::InputInt("##s", &rules[p].step);
+                    } else if (rules[p].mode == PartRule::Formula) {
+                        ImGui::SameLine();
+                        ImGui::SetNextItemWidth(-1);
+                        ImGui::PushFont(fMono);
+                        ImGui::InputText("##f", rules[p].formula, sizeof rules[p].formula);
+                        ImGui::PopFont();
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::PopID();
+            };
+            ImGui::Separator();
+            partsEditor("nom", "Nom", st.grpName, [](const Variable& v) { return v.name; }, false);
+            ImGui::Separator();
+            ImGui::PushFont(fBold); ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Adresse"); ImGui::PopFont();
+            ImGui::SameLine(190 * S);
+            ImGui::SetNextItemWidth(420 * S);
+            const char* am[] = {"À la suite (selon la zone et la taille du type)", "Règle pour chaque nombre (formules…)", "Identiques", "Vides"};
+            ImGui::Combo("##am", &st.grpAddr, am, 4);
+            if (st.grpAddr == GroupDupOptions::AddrNext) textDim("    %%MW10.15 → %%MW11.0 · %%MW100 (DINT) → %%MW102 · %%MD4 → %%MD6 · %%M1000 (ARRAY[0..159] OF EBOOL) → %%M1160 · %%I0.3.44 → %%I0.3.45");
+            if (st.grpAddr == GroupDupOptions::AddrRules) partsEditor("adr", "    découpage", st.grpAddress, [](const Variable& v) { return v.address; }, true);
+            ImGui::Separator();
+            partsEditor("com", "Commentaire", st.grpComment, [](const Variable& v) { return v.comment; }, true);
+            ImGui::Separator();
+            textDim("Formules : %s", groupFormulaHelp());
+
+            GroupDupOptions o = groupOptionsFromUi();
+            auto pv = sh.groupPreview(st.grpIds, o);
+            int takenN = 0, takenA = 0;
+            std::string firstErr;
+            for (auto& r : pv) { takenN += r.nameTaken; takenA += r.addressTaken; if (firstErr.empty() && !r.error.empty()) firstErr = r.name + " — " + r.error; }
             sectionTitle("Aperçu");
-            if (ImGui::BeginTable("##dp", 3, ImGuiTableFlags_BordersInner | ImGuiTableFlags_BordersOuter | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0, 150 * S))) {
-                ImGui::TableSetupColumn("Nom"); ImGui::TableSetupColumn("Adresse"); ImGui::TableSetupColumn("Commentaire");
+            ImGui::SameLine();
+            textDim("%d variable(s) créée(s)", (int)pv.size());
+            // l'aperçu prend la place restante à l'écran (boutons toujours visibles)
+            float used = ImGui::GetCursorScreenPos().y - ImGui::GetWindowPos().y;
+            float footer = 70 * S;
+            float previewH = std::clamp(ImGui::GetMainViewport()->Size.y * 0.94f - used - footer, 90 * S,
+                                        (float)std::min<size_t>(pv.size() + 1, 14) * ImGui::GetTextLineHeightWithSpacing() * 1.25f + 8 * S);
+            if (ImGui::BeginTable("##gp", 5, ImGuiTableFlags_BordersInner | ImGuiTableFlags_BordersOuter | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable,
+                                  ImVec2(0, previewH))) {
+                ImGui::TableSetupScrollFreeze(0, 1);
+                ImGui::TableSetupColumn("Copie", ImGuiTableColumnFlags_WidthFixed, 56 * S);
+                ImGui::TableSetupColumn("Nom", ImGuiTableColumnFlags_WidthFixed, 250 * S);
+                ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 160 * S);
+                ImGui::TableSetupColumn("Adresse", ImGuiTableColumnFlags_WidthFixed, 130 * S);
+                ImGui::TableSetupColumn("Commentaire", ImGuiTableColumnFlags_WidthStretch);
                 ImGui::TableHeadersRow();
                 ImGui::PushFont(fMono);
-                for (size_t i = 0; i < names.size() && i < 200; ++i) {
-                    ImGui::TableNextRow();
-                    bool clash = sh.doc.indexOfName(names[i]) >= 0;
-                    ImGui::TableSetColumnIndex(0);
-                    if (clash) ImGui::TextColored(v4(C_RED), "%s (existe)", names[i].c_str()); else ImGui::TextUnformatted(names[i].c_str());
-                    ImGui::TableSetColumnIndex(1); ImGui::TextUnformatted(ad[i].c_str());
-                    ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted(cm[i].c_str());
-                }
+                ImGuiListClipper clip;
+                clip.Begin((int)pv.size());
+                while (clip.Step())
+                    for (int i = clip.DisplayStart; i < clip.DisplayEnd; ++i) {
+                        auto& r = pv[i];
+                        ImGui::TableNextRow();
+                        if (r.index == 0 && i > 0) ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, rgb(0xe4e6e1));
+                        ImGui::TableSetColumnIndex(0); ImGui::Text("%d.%d", r.copy, r.index + 1);
+                        ImGui::TableSetColumnIndex(1);
+                        if (!r.error.empty()) ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, C_RED);
+                        else if (r.nameTaken) ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, C_AMBER);
+                        ImGui::TextUnformatted(r.name.c_str());
+                        ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted(r.type.c_str());
+                        ImGui::TableSetColumnIndex(3);
+                        if (r.addressTaken) ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, C_AMBER);
+                        ImGui::TextUnformatted(r.address.c_str());
+                        ImGui::TableSetColumnIndex(4); ImGui::TextUnformatted(r.comment.c_str());
+                    }
                 ImGui::PopFont();
                 ImGui::EndTable();
             }
-            if (conflicts) {
-                ImVec2 p = ImGui::GetCursorScreenPos();
-                std::string w = "  " + std::to_string(conflicts) + " nom(s) existent déjà : ils seront ignorés.";
-                ImVec2 sz = ImGui::CalcTextSize(w.c_str());
-                ImGui::GetWindowDrawList()->AddRectFilled(p, p + ImVec2(ImGui::GetContentRegionAvail().x, sz.y + 8 * S), C_AMBER);
-                ImGui::SetCursorScreenPos(p + ImVec2(0, 4 * S));
-                ImGui::TextUnformatted(w.c_str());
-                ImGui::Dummy(ImVec2(0, 4 * S));
-            }
-            if (btn("OK", true, ImVec2(110 * S, 0))) {
-                sh.checkpoint("Dupliquer × " + std::to_string(st.dupCount));
-                auto made = sh.duplicate(st.dupVar, o);
-                afterChange();
-                toast(std::to_string(made.size()) + " variable(s) créée(s).");
-                ImGui::CloseCurrentPopup();
+            if (btn("OK", true, ImVec2(110 * S, 0), firstErr.empty())) {
+                std::string err;
+                auto made = sh.groupDuplicate(st.grpIds, o, err);
+                if (!err.empty()) toast(err, true);
+                else {
+                    afterChange();
+                    if (!made.empty()) {
+                        int r0 = sh.rowOf(RowKey{made.front(), ""}), r1 = sh.rowOf(RowKey{made.back(), ""});
+                        if (r0 >= 0 && r1 >= 0) { st.anchor = {r0, 0}; st.cur = {r1, 0}; st.scrollToRow = r0; st.scrollCenter = true; }
+                    }
+                    toast(std::to_string(made.size()) + " variable(s) créée(s) — Ctrl+Z pour annuler.");
+                    ImGui::CloseCurrentPopup();
+                }
             }
             ImGui::SameLine();
             if (btn("Annuler", false, ImVec2(110 * S, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+            // état sur la ligne des boutons (hauteur constante : les boutons ne bougent pas)
+            std::string msg;
+            ImU32 bg = C_AMBER, fg = C_TEXT;
+            if (!firstErr.empty()) { msg = "Formule invalide : " + firstErr; bg = C_RED; fg = C_WHITE; }
+            else {
+                if (takenN) msg += std::to_string(takenN) + " nom(s) déjà pris (suffixe _2)";
+                if (takenA) msg += (msg.empty() ? "" : " · ") + std::to_string(takenA) + " adresse(s) déjà utilisée(s) : à vérifier";
+            }
+            if (!msg.empty()) {
+                ImGui::SameLine(0, 16 * S);
+                ImVec2 p = ImGui::GetCursorScreenPos();
+                float w = ImGui::GetContentRegionAvail().x, h = ImGui::GetFrameHeight();
+                ImGui::GetWindowDrawList()->AddRectFilled(p, p + ImVec2(w, h), bg);
+                ImGui::PushClipRect(p, p + ImVec2(w, h), true);
+                ImGui::SetCursorScreenPos(p + ImVec2(8 * S, ImGui::GetStyle().FramePadding.y));
+                ImGui::PushStyleColor(ImGuiCol_Text, v4(fg));
+                ImGui::TextUnformatted(msg.c_str());
+                ImGui::PopStyleColor();
+                ImGui::PopClipRect();
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", msg.c_str());
+            }
             ImGui::EndPopup();
         }
     }
@@ -1897,7 +2041,7 @@ void helpWindow() {
                            {"Ctrl+→ / Ctrl+←", "Déplier / replier la ligne"}, {"Entrée, F2, double-clic", "Modifier la cellule"}, {"Taper du texte", "Remplace le contenu de la cellule"},
                            {"Échap", "Annuler la saisie"}, {"Suppr", "Effacer les cellules sélectionnées"}, {"Ctrl+C / Ctrl+X / Ctrl+V", "Copier / couper / coller (compatible Excel, Bloc-notes)"},
                            {"Ctrl+Maj+V", "Coller les valeurs seules"}, {"Ctrl+Alt+V", "Coller comme nouvelles variables (choix des colonnes)"},
-                           {"Ctrl+D / Ctrl+Maj+D", "Dupliquer / dupliquer × N"}, {"Ctrl+B", "Remplir vers le bas"}, {"Ctrl++ / Ctrl+-", "Insérer / supprimer une ligne"},
+                           {"Ctrl+D / Ctrl+Maj+D", "Dupliquer la sélection / dupliquer le groupe × N"}, {"Ctrl+B", "Remplir vers le bas"}, {"Ctrl++ / Ctrl+-", "Insérer / supprimer une ligne"},
                            {"Ctrl+A", "Tout sélectionner"}, {"Ctrl+F / Ctrl+H", "Rechercher / remplacer"}, {"F1", "Cette aide"},
                            {"Clic droit (cellule)", "Menu : insérer, dupliquer, taille du tableau, attributs…"}, {"Clic droit (en-tête)", "Afficher / masquer les colonnes"}});
             break;
@@ -1940,7 +2084,10 @@ void helpWindow() {
             helpText("Sur des variables, avec la colonne Nom sélectionnée : de NOUVELLES variables sont créées sous la sélection. Le dernier nombre du nom est incrémenté (DI_ANT05_DEF_DISJ → DI_ANT06_DEF_DISJ), de même l'adresse (dernier champ : %I0.2.33 → %I0.2.34) et le commentaire. Le type, les attributs et les valeurs initiales sont recopiés.");
             helpText("Sur le dernier élément d'un tableau : le tableau est AGRANDI (ARRAY[1..22] → ARRAY[1..25]) et les nouvelles valeurs suivent la série.");
             helpText("Ailleurs : les cellules sous la sélection sont remplies (comme Excel). Nombres : progression (1, 2, 3 ou le pas des deux premières). Textes numérotés : le dernier nombre avance en gardant les zéros (ANT05 → ANT06). Formules : les références relatives se décalent, N() vaut 1, 2, 3…");
-            helpText("Dupliquer × N (Ctrl+Maj+D) : n copies d'une variable avec un motif de nom ({n}, {n:00}), un pas, une adresse et un commentaire numérotés. Les noms déjà pris sont signalés et ignorés.");
+            helpText("Dupliquer × N (Ctrl+Maj+D) : sélectionnez une variable ou un groupe de lignes (ex. toutes les variables d'une antenne), puis choisissez le nombre de copies. Chaque nombre du nom, de l'adresse et du commentaire est repéré (‹1›, ‹2›…) et reçoit une règle : Suite (E1, E2 → E3, E4 : le groupe continue), + pas à chaque copie (ANT13 → ANT14, ANT15), Identique, Formule, ou Comme le nom (« Antenne 13 » suit ANT13).");
+            helpText("Adresses : « À la suite » continue chaque zone en tenant compte de la taille du type (%MW10.15 → %MW11.0 ; un DINT occupe 2 mots ; un tableau de 160 EBOOL en %M1000 → %M1160), ou une règle par nombre, par exemple mot =10+ENT(R/16) et bit =MOD(R;16).");
+            helpText((std::string("Variables des formules : ") + groupFormulaHelp()).c_str());
+            helpText("Ctrl+D duplique la sélection une fois, juste en dessous, avec les règles par défaut. Les noms déjà pris reçoivent le suffixe _2 ; les adresses déjà utilisées sont signalées dans l'aperçu.");
             break;
         case 4:
             helpText("Tableaux : ARRAY[a..b] OF type (et ARRAY[a..b,c..d] à plusieurs dimensions). Dépliez pour voir chaque élément [i], sa valeur initiale et son commentaire. Clic droit › Changer la taille du tableau… ou étirez le dernier élément. Clic droit sur un élément › Insérer / supprimer un élément décale les valeurs suivantes.");

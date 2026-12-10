@@ -32,7 +32,7 @@ Aide complète dans l'application : **F1** (raccourcis, formules avec exemples, 
   - sur le dernier élément d'un tableau : agrandit le tableau (`ARRAY[1..44]` → `ARRAY[1..46]`) ;
   - sinon : remplit les cellules (séries, formules décalées). Ctrl pendant le glissement : copier sans incrémenter.
 - **Clic droit** : couper / copier / coller, coller comme nouvelles variables, insérer une ligne ou une colonne
-  de travail, dupliquer, **dupliquer × N** (motifs `{n}`, `{n:00}`, aperçu), taille du tableau,
+  de travail, dupliquer (le groupe), **dupliquer le groupe × N** (voir plus bas), taille du tableau,
   convertir en tableau, ajouter un attribut, remplir vers le bas, supprimer.
 - **Clic droit sur un en-tête de colonne** : afficher / masquer les colonnes, insérer / renommer /
   supprimer une colonne de travail.
@@ -58,11 +58,36 @@ Aide complète dans l'application : **F1** (raccourcis, formules avec exemples, 
 | Ctrl+C / Ctrl+X / Ctrl+V | Copier / couper / coller |
 | Ctrl+Maj+V | Coller les valeurs seules |
 | Ctrl+Alt+V | Coller comme nouvelles variables |
-| Ctrl+D / Ctrl+Maj+D | Dupliquer / dupliquer × N |
+| Ctrl+D / Ctrl+Maj+D | Dupliquer la sélection (bloc, numéros continués) / dupliquer le groupe × N |
 | Ctrl+B | Remplir vers le bas |
 | Ctrl++ / Ctrl+- (pavé numérique) | Insérer / supprimer une ligne |
 | Ctrl+F / Ctrl+H | Rechercher / remplacer |
 | F1 | Aide |
+
+## Dupliquer un groupe de lignes
+
+Sélectionnez une ou plusieurs lignes (par ex. `AO_IN_E1 %MW10.0` et `AO_IN_E2 %MW10.1`), puis
+**Ctrl+Maj+D** (ou clic droit → *Dupliquer le groupe × N…*). Le dialogue découpe le **nom**, l'**adresse**
+et le **commentaire** en nombres repérés `‹1›`, `‹2›`… (`%MW‹1:10›.‹2:0›`) et donne une règle à chacun :
+
+| Règle | Effet | Exemple |
+|---|---|---|
+| Suite | le groupe continue | E1, E2 → E3, E4, E5, E6… |
+| + pas à chaque copie | + pas × n° de copie | ANT13 → ANT14, ANT15… |
+| Identique | recopié tel quel | `_S1` reste `_S1` |
+| Formule | formule Excel avec K, I, M, N, R, V | `=V+10*K` |
+| Comme le nom | prend la nouvelle valeur du nombre du nom de même valeur | « Antenne 13 » suit ANT13 |
+
+Variables des formules : **K** = n° de copie (1…N), **I** = position dans le groupe (0…M‑1),
+**M** = nombre de lignes du groupe, **N** = nombre de copies, **R** = K×M+I (rang global, l'original vaut 0…M‑1),
+**V** = valeur d'origine de ce nombre.
+
+Adresses : **À la suite** continue chaque zone selon la taille du type (`%MW10.15` → `%MW11.0`, un DINT occupe
+2 mots, `%M1000` d'un `ARRAY[0..159] OF EBOOL` → `%M1160`, `%I0.3.44` → `%I0.3.45`), ou **règle par nombre**
+— pour des bits de mots, les formules sont préremplies : mot `=10+ENT(R/16)`, bit `=MOD(R;16)` ; 2 bits par
+voie en `%MW20` : `=20+ENT(R*2/16)` et `=MOD(R*2;16)`. L'aperçu signale en ambre les noms déjà pris
+(suffixe `_2`) et les adresses déjà utilisées, en rouge les formules invalides. **Ctrl+D** fait une copie du
+bloc juste en dessous avec les règles par défaut (E1, E2 → E3, E4) ; Ctrl+Z annule.
 
 ## Formules
 
