@@ -174,6 +174,7 @@ public:
     std::vector<uint64_t> groupDuplicate(const std::vector<uint64_t>& ids, const GroupDupOptions& o, std::string& err);
     long storageUnits(const std::string& type, bool bits) const;   // taille en bits (zones bit) ou en mots
     long storageBytes(const std::string& type) const;               // octets (DDT : champs alignés sur 16 bits)
+    std::vector<long> ddtFieldOffsets(const std::string& type) const;   // décalage en octets de chaque champ d'un DDT (vide sinon)
 
     // carte mémoire
     bool spanFor(const std::string& address, const std::string& type, MemSpan& out) const;

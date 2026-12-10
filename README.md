@@ -103,6 +103,11 @@ Survol : variables de la case ; clic : aller à la variable. Les grandes plages 
 - **Chevauchements** (ex. DINT en `%MW100` + INT en `%MW101`, EBOOL dans un tableau de `%M`, même voie d'E/S deux fois) :
   avertissement ambre dans la colonne Adresse, liste cliquable en haut de la carte. Un mot et ses bits
   (`%MW10` et `%MW10.3`) ne sont pas signalés.
+- **Liste des variables** (onglet E/S, et bouton dans chaque zone mémoire) : arbre dépliable. E/S regroupées par
+  module (`0.3` pour `%I0.3.x` et `%IW0.3.x`, `%I\2.1\0.3.x` en déporté, voies `%CH`), voies dans l'ordre naturel.
+  Tableaux et DDT se déplient jusqu'aux éléments avec leur adresse calculée (`[3]` d'un tableau d'INT en `%MW200` →
+  `%MW203` ; tableaux de BYTE : octet 0 / 1 ; champs de DDT : adresse estimée « ≈ »). Filtre, tout déplier / replier,
+  clic = aller à la ligne dans la grille.
 - **Chercher N mots libres à partir de…** : première plage libre assez grande (départ pair en option), surlignée,
   adresse copiable.
 - La **duplication de groupe** signale aussi les adresses qui chevauchent des variables existantes.

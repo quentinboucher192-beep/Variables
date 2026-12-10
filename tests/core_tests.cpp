@@ -569,6 +569,13 @@ static void testMemoryMap(const std::string& fixture) {
     CHECK_EQ(pv[0].address, std::string("%MW102"));
     CHECK(pv[0].addressTaken);     // %MW102..103 recouvre AUTRE
     CHECK(!pv[1].addressTaken);    // %MW104
+    // E/S déportées M580 et voies d'IODDT : adresses valides, comparées entre elles
+    Sheet io;
+    if (!loadSheet(io, groupXsy(var("R1", "EBOOL", "%I\\2.1\\0.3.4", "") + var("R2", "EBOOL", "%I\\2.1\\0.3.4", "") +
+                                var("CH1", "INT", "%CH0.3.0", "") + var("CH2", "INT", "%CH0.3.1", "")))) return;
+    CHECK(io.issue(io.rows[0].key, 2) != nullptr && io.issue(io.rows[0].key, 2)->sev == Severity::Warning);   // en double, pas invalide
+    CHECK(io.issue(io.rows[2].key, 2) == nullptr);
+    CHECK_EQ(io.memoryOverlaps(io.memorySpans()).size(), (size_t)1);
     // le fichier réel : aucun chevauchement
     std::string big = readAll(fixture);
     Sheet f;

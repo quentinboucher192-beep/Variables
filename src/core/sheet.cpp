@@ -902,6 +902,22 @@ long Sheet::storageBytes(const std::string& type) const {
     return 2;
 }
 
+std::vector<long> Sheet::ddtFieldOffsets(const std::string& type) const {
+    std::vector<long> out;
+    TypeInfo t = parseType(type);
+    if (t.kind != TypeInfo::Named) return out;
+    auto it = doc.ddts.find(toUpper(t.name));
+    if (it == doc.ddts.end()) return out;
+    long off = 0;
+    for (auto& f : it->second.fields) {   // mêmes règles que storageBytes
+        long b = storageBytes(f.type);
+        if (b >= 2 && off % 2) ++off;
+        out.push_back(off);
+        off += b;
+    }
+    return out;
+}
+
 // ------------------------------------------------------------------ carte mémoire
 
 const char* memZoneName(int z) {
@@ -922,7 +938,7 @@ std::string memAddress(int z, long long bit, bool asBit) {
 bool Sheet::spanFor(const std::string& address, const std::string& type, MemSpan& out) const {
     static const std::regex wordBit("^%([MKS])W(\\d+)\\.(\\d+)$", std::regex::icase);
     static const std::regex mem("^%([MKS])([WDF]?)(\\d+)$", std::regex::icase);
-    static const std::regex topo("^%(I|Q)(W|D|F|B|X)?[0-9]+(\\.[0-9]+)*(\\.ERR)?$", std::regex::icase);
+    static const std::regex topo("^%(I|Q|CH)(W|D|F|B|X)?(\\\\[0-9]+(\\.[0-9]+)*\\\\)?[0-9]+(\\.[0-9]+)*(\\.ERR)?$", std::regex::icase);
     std::string a = trim(address);
     if (a.empty()) return false;
     auto zoneOf = [](char c, bool words) {
@@ -1668,7 +1684,7 @@ void Sheet::validate() {
     issues.clear();
     issueAt.clear();
     static const std::regex nameRe("^[A-Za-z_][A-Za-z0-9_]*$");
-    static const std::regex addrRe("^%(I|Q|M|S|K)(W|D|F|B|X)?[0-9]+(\\.[0-9]+)*(\\.ERR)?$", std::regex::icase);
+    static const std::regex addrRe("^%(I|Q|M|S|K|CH)(W|D|F|B|X)?(\\\\[0-9]+(\\.[0-9]+)*\\\\)?[0-9]+(\\.[0-9]+)*(\\.ERR)?$", std::regex::icase);
     std::map<std::string, int> seen;
     for (auto& v : doc.vars) if (v.type != "#ELEMENT") seen[toUpper(v.name)]++;
     auto add = [&](const RowKey& k, int col, Severity s, const std::string& m) {

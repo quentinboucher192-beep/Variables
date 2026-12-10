@@ -103,6 +103,9 @@ struct State {
     int mapFoundZone = -1;
     long long mapFoundStart = 0, mapFoundLen = 0;
     bool mapScrollFound = false;
+    bool mapList = false;        // zones mémoire : liste au lieu de la grille
+    int mapOpenAll = 0;          // 1 : tout déplier, -1 : tout replier (une image)
+    char mapFilter[64] = {0};
     int helpSection = 0;
     char helpSearch[128] = {0};
     Pending pending = Pending::None;
@@ -2065,6 +2068,220 @@ std::string varLabel(uint64_t id) {
     return v ? v->name + "  " + v->type + "  " + v->address : "?";
 }
 
+
+// ---- liste arborescente des variables d'une zone (E/S : par module ; mémoire : par adresse)
+
+// Module d'une adresse d'E/S : %I0.3.44 / %IW0.3.2.0 → "0.3" ; %I\2.1\0.3.44 → "\2.1\0.3"
+std::string ioModule(const std::string& address) {
+    std::string a = toUpper(address);
+    if (a.size() > 4 && a.compare(a.size() - 4, 4, ".ERR") == 0) a.resize(a.size() - 4);
+    size_t i = 1;
+    while (i < a.size() && std::isalpha((unsigned char)a[i])) ++i;
+    std::string rest = a.substr(i), head;
+    if (!rest.empty() && rest[0] == '\\') {
+        size_t e = rest.find('\\', 1);
+        if (e != std::string::npos) { head = rest.substr(0, e + 1); rest = rest.substr(e + 1); }
+    }
+    size_t d1 = rest.find('.');
+    size_t d2 = d1 == std::string::npos ? std::string::npos : rest.find('.', d1 + 1);
+    return head + (d2 == std::string::npos ? rest : rest.substr(0, d2));
+}
+
+// tri naturel : %I0.3.9 avant %I0.3.10
+bool naturalLess(const std::string& a, const std::string& b) {
+    size_t i = 0, j = 0;
+    while (i < a.size() && j < b.size()) {
+        if (std::isdigit((unsigned char)a[i]) && std::isdigit((unsigned char)b[j])) {
+            size_t i2 = i, j2 = j;
+            while (i2 < a.size() && std::isdigit((unsigned char)a[i2])) ++i2;
+            while (j2 < b.size() && std::isdigit((unsigned char)b[j2])) ++j2;
+            long long x = std::stoll(a.substr(i, std::min<size_t>(i2 - i, 17))), y = std::stoll(b.substr(j, std::min<size_t>(j2 - j, 17)));
+            if (x != y) return x < y;
+            i = i2; j = j2;
+        } else {
+            char x = (char)std::toupper((unsigned char)a[i]), y = (char)std::toupper((unsigned char)b[j]);
+            if (x != y) return x < y;
+            ++i; ++j;
+        }
+    }
+    return a.size() - i < b.size() - j;
+}
+
+void applyOpenAll() {
+    if (st.mapOpenAll) ImGui::SetNextItemOpen(st.mapOpenAll > 0);
+}
+
+// Une ligne de variable ou d'élément, dépliable si le type a des enfants.
+// base/unit : adresse du nœud dans la zone (bits), -1 si inconnue (E/S, champs de DDT).
+void mapNode(const Variable& v, const std::string& path, const std::string& type, const std::string& label, const std::string& addr,
+             int zone, long long base, bool wordBit, bool conflict, int depth) {
+    Sheet& sh = st.sheet;
+    const Document& d = sh.doc;
+    ImGui::TableNextRow();
+    if (conflict) ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, C_AMBER);
+    ImGui::TableSetColumnIndex(0);
+    bool kids = depth < 12 && d.hasChildren(type);
+    ImGuiTreeNodeFlags fl = ImGuiTreeNodeFlags_SpanFullWidth | ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_OpenOnDoubleClick;
+    if (!kids) fl |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
+    if (kids) applyOpenAll();
+    ImGui::PushID(path.empty() ? ("v" + std::to_string(v.id)).c_str() : path.c_str());
+    ImGui::PushFont(path.empty() ? fBold : fMono);
+    bool open = ImGui::TreeNodeEx("##n", fl, "%s", label.c_str());
+    ImGui::PopFont();
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Left) && !ImGui::IsItemToggledOpen()) selectKey(RowKey{v.id, path}, 0);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Clic : aller à la ligne dans la grille");
+    ImGui::TableSetColumnIndex(1);
+    ImGui::PushFont(fMono);
+    ImGui::TextUnformatted(addr.c_str());
+    ImGui::TableSetColumnIndex(2);
+    ImGui::TextUnformatted(type.c_str());
+    ImGui::PopFont();
+    ImGui::TableSetColumnIndex(3);
+    const std::string* own = path.empty() ? nullptr : v.elemComment(path);
+    std::string com = path.empty() ? v.comment : (own ? *own : d.commentAt(v, path));
+    if (!path.empty() && !own) ImGui::PushStyleColor(ImGuiCol_Text, v4(C_DIM));
+    ImGui::TextUnformatted(com.c_str());
+    if (!path.empty() && !own) ImGui::PopStyleColor();
+    if (kids && open) {
+        TypeInfo t = parseType(type);
+        bool isArray = t.kind == TypeInfo::Array;
+        long long elemBits = 0;
+        long elemBytes = 0;
+        if (isArray && base >= 0) {
+            if (wordBit || !memZoneIsWords(zone)) elemBits = sh.storageUnits(t.elemType, true);
+            else {   // octets : un tableau de BYTE range 2 éléments par mot
+                elemBytes = sh.storageBytes(t.elemType);
+                if (elemBytes > 1 && elemBytes % 2) ++elemBytes;
+                elemBits = (long long)elemBytes * 8;
+            }
+        }
+        auto ch = d.children(type, 5000);
+        std::vector<long> offs = (!isArray && base >= 0 && memZoneIsWords(zone) && !wordBit) ? sh.ddtFieldOffsets(type) : std::vector<long>();
+        for (size_t ci = 0; ci < ch.size(); ++ci) {
+            const Child& c = ch[ci];
+            std::string cp = joinPath(path, c.label);
+            std::string ca;
+            long long cb = -1;
+            if (isArray && base >= 0 && c.isIndex) {
+                cb = base + c.index * elemBits;
+                ca = memAddress(zone, cb, wordBit);
+                if (elemBytes == 1) ca += (cb / 8) % 2 ? " octet 1" : " octet 0";
+            } else if (ci < offs.size()) {   // champ de DDT : adresse estimée (alignement 16 bits)
+                cb = base + (long long)offs[ci] * 8;
+                ca = "≈ " + memAddress(zone, cb);
+                if (sh.storageBytes(c.type) == 1) ca += (offs[ci] % 2) ? " octet 1" : " octet 0";
+            }
+            mapNode(v, cp, c.type, c.label, ca, zone, cb, wordBit, false, depth + 1);
+        }
+        if ((long)ch.size() < d.childCount(type)) {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            textDim("… %ld éléments au total (dépliez dans la grille pour tout voir)", d.childCount(type));
+        }
+        ImGui::TreePop();
+    }
+    ImGui::PopID();
+}
+
+void mapVariableList(int Z) {
+    Sheet& sh = st.sheet;
+    std::set<uint64_t> conflicted;
+    for (auto& o : gMap.overlaps) if (o.zone == Z) { conflicted.insert(o.a); conflicted.insert(o.b); }
+    std::vector<const MemSpan*> vs;
+    std::string f = toUpper(st.mapFilter);
+    for (auto& sp : gMap.spans) {
+        if (sp.zone != Z) continue;
+        const Variable* v = sh.doc.find(sp.var);
+        if (!v) continue;
+        if (!f.empty() && toUpper(v->name).find(f) == std::string::npos && toUpper(v->address).find(f) == std::string::npos &&
+            toUpper(v->comment).find(f) == std::string::npos && toUpper(v->type).find(f) == std::string::npos)
+            continue;
+        vs.push_back(&sp);
+    }
+    std::sort(vs.begin(), vs.end(), [&](const MemSpan* a, const MemSpan* b) {
+        if (Z == ZoneIO) {
+            const std::string &x = sh.doc.find(a->var)->address, &y = sh.doc.find(b->var)->address;
+            std::string mx = ioModule(x), my = ioModule(y);
+            if (mx != my) return naturalLess(mx, my);
+            return naturalLess(x, y);
+        }
+        if (a->start != b->start) return a->start < b->start;
+        return !a->wordBit && b->wordBit;
+    });
+    // barre : filtre + tout déplier / replier
+    ImGui::SetNextItemWidth(260 * S);
+    ImGui::InputTextWithHint("##mf", "Filtrer (nom, adresse, type, commentaire)", st.mapFilter, sizeof st.mapFilter);
+    ImGui::SameLine();
+    int openAll = 0;
+    if (btn("Tout déplier")) openAll = 1;
+    ImGui::SameLine();
+    if (btn("Tout replier")) openAll = -1;
+    ImGui::SameLine();
+    textDim("%d variable(s)", (int)vs.size());
+    if (ImGui::BeginTable("##ml", 4, ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_BordersOuter | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable,
+                          ImVec2(0, 0))) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn(Z == ZoneIO ? "Module / variable" : "Variable", ImGuiTableColumnFlags_WidthStretch, 1.1f);
+        ImGui::TableSetupColumn(Z == ZoneIO ? "Adresse" : "Adresse (occupe)", ImGuiTableColumnFlags_WidthFixed, (Z == ZoneIO ? 130 : 190) * S);
+        ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthStretch, 0.9f);
+        ImGui::TableSetupColumn("Commentaire", ImGuiTableColumnFlags_WidthStretch, 1.6f);
+        ImGui::TableHeadersRow();
+        st.mapOpenAll = openAll;
+        auto varRow = [&](const MemSpan& sp) {
+            const Variable& v = *sh.doc.find(sp.var);
+            std::string addr = v.address;
+            if (Z != ZoneIO) {
+                bool words = memZoneIsWords(Z);
+                long long last = sp.end() - (words && !sp.wordBit ? 16 : 1);
+                if (last > sp.start) addr += "  → " + memAddress(Z, last, sp.wordBit);
+            }
+            mapNode(v, "", v.type, v.name, addr, Z, Z == ZoneIO ? -1 : sp.start, sp.wordBit, conflicted.count(v.id) > 0, 0);
+        };
+        if (Z == ZoneIO) {
+            // regroupement par module (rack.module)
+            size_t i = 0;
+            while (i < vs.size()) {
+                std::string mod = ioModule(sh.doc.find(vs[i]->var)->address);
+                size_t j = i;
+                int nConf = 0;
+                while (j < vs.size() && ioModule(sh.doc.find(vs[j]->var)->address) == mod) { nConf += conflicted.count(vs[j]->var) > 0; ++j; }
+                ImGui::TableNextRow();
+                ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, nConf ? C_AMBER : C_LOCKED);
+                ImGui::TableSetColumnIndex(0);
+                applyOpenAll();
+                if (!st.mapOpenAll) ImGui::SetNextItemOpen(vs.size() <= 60 || nConf > 0, ImGuiCond_Once);   // aperçu replié si beaucoup de voies
+                ImGui::PushFont(fBold);
+                bool open = ImGui::TreeNodeEx(("Module " + mod + "##m" + mod).c_str(), ImGuiTreeNodeFlags_SpanAllColumns);
+                ImGui::PopFont();
+                ImGui::TableSetColumnIndex(1);
+                textDim("%d variable(s)%s", (int)(j - i), nConf ? " · conflit" : "");
+                // objets présents : %I ×44, %IW ×4…
+                std::map<std::string, int> kinds;
+                for (size_t k = i; k < j; ++k) {
+                    std::string a = toUpper(sh.doc.find(vs[k]->var)->address);
+                    size_t e = 1;
+                    while (e < a.size() && std::isalpha((unsigned char)a[e])) ++e;
+                    std::string kd = a.substr(0, e);
+                    if (a.size() > 4 && a.compare(a.size() - 4, 4, ".ERR") == 0) kd += " .ERR";
+                    kinds[kd]++;
+                }
+                std::string ks;
+                for (auto& [k, n] : kinds) ks += (ks.empty() ? "" : " · ") + k + " ×" + std::to_string(n);
+                ImGui::TableSetColumnIndex(2);
+                textDim("%s", ks.c_str());
+                if (open) {
+                    for (size_t k = i; k < j; ++k) varRow(*vs[k]);
+                    ImGui::TreePop();
+                }
+                i = j;
+            }
+        } else
+            for (auto* sp : vs) varRow(*sp);
+        st.mapOpenAll = 0;
+        ImGui::EndTable();
+    }
+}
+
 void memoryMapWindow() {
     if (!st.showMap) return;
     rebuildMap();
@@ -2097,9 +2314,9 @@ void memoryMapWindow() {
         if (d.overlaps) lbl += " · " + std::to_string(d.overlaps) + " conflit(s)";
         lbl += "##z" + std::to_string(z);
         bool cur = z == st.mapZone;
-        if (cur) { ImGui::PushStyleColor(ImGuiCol_Button, v4(C_NAVY)); ImGui::PushStyleColor(ImGuiCol_Text, v4(C_WHITE)); }
+        if (cur) { ImGui::PushStyleColor(ImGuiCol_Button, v4(C_NAVY)); ImGui::PushStyleColor(ImGuiCol_ButtonHovered, v4(C_STEEL)); ImGui::PushStyleColor(ImGuiCol_ButtonActive, v4(C_NAVY)); ImGui::PushStyleColor(ImGuiCol_Text, v4(C_WHITE)); }
         if (btn(lbl.c_str())) st.mapZone = z;
-        if (cur) ImGui::PopStyleColor(2);
+        if (cur) ImGui::PopStyleColor(4);
         ImGui::SameLine();
     }
     ImGui::NewLine();
@@ -2184,7 +2401,19 @@ void memoryMapWindow() {
     } else {
         textDim("Aucune adresse d'entrée/sortie utilisée deux fois.");
     }
-    if (Z == ZoneIO) { ImGui::End(); return; }
+    if (Z != ZoneIO) {   // vue : grille ou liste
+        auto tab = [&](const char* l, bool on) {
+            if (on) { ImGui::PushStyleColor(ImGuiCol_Button, v4(C_NAVY)); ImGui::PushStyleColor(ImGuiCol_ButtonHovered, v4(C_STEEL)); ImGui::PushStyleColor(ImGuiCol_ButtonActive, v4(C_NAVY)); ImGui::PushStyleColor(ImGuiCol_Text, v4(C_WHITE)); }
+            bool r = btn(l);
+            if (on) ImGui::PopStyleColor(4);
+            return r;
+        };
+        if (tab("Carte##vg", !st.mapList)) st.mapList = false;
+        ImGui::SameLine();
+        if (tab("Liste des variables##vl", st.mapList)) st.mapList = true;
+        if (st.mapList) ImGui::SameLine(0, 18 * S);
+    }
+    if (Z == ZoneIO || st.mapList) { mapVariableList(Z); ImGui::End(); return; }
 
     // légende
     float cs = 22 * S, gap = 2 * S;
@@ -2436,6 +2665,7 @@ void helpWindow() {
             helpText("Chaque case est un mot (ou un bit pour %M) : gris clair = libre, bleu = occupé, petits carrés = bits %MWi.j utilisés, ambre = chevauchement. Survolez une case pour voir les variables, cliquez pour aller à la variable dans la grille. Les grandes plages vides sont résumées sur une ligne.");
             helpText("Taille occupée : INT 1 mot, DINT/REAL/TIME 2, LREAL/DT 4, STRING[n] (n+1)/2, tableaux = nombre d'éléments × taille, DDT = somme des champs (BOOL/BYTE sur 1 octet, champs de 2 octets ou plus alignés sur un mot). Sur M580 l'alignement des DDT peut être plus large : leur taille est alors un minimum.");
             helpText("Un chevauchement (ex. un DINT en %MW100 et un INT en %MW101, ou un EBOOL dans un tableau de %M) est signalé en ambre dans la colonne Adresse et listé en haut de la carte. Un mot et ses bits (%MW10 et %MW10.3) ne sont pas signalés : c'est un usage courant. Pour les entrées/sorties, seules les adresses identiques sont comparées.");
+            helpText("Onglet E/S, et bouton « Liste des variables » des zones mémoire : les variables en arbre. Les E/S sont regroupées par module (rack.module, ex. 0.3 pour %I0.3.x et %IW0.3.x, avec le détail %I ×44 · %IW ×4), les voies triées dans l'ordre. Chaque tableau ou DDT se déplie jusqu'à ses éléments avec leur adresse calculée (%MW203 pour l'élément [3] d'un tableau d'INT en %MW200 ; tableaux de BYTE : octet 0 / octet 1 de chaque mot ; champs de DDT : adresse estimée, notée ≈). Filtre, Tout déplier / Tout replier, clic sur une ligne : aller à la ligne dans la grille.");
             helpText("« Chercher N mots libres à partir de… » donne la première plage libre assez grande (départ pair en option pour les DINT et REAL), la surligne et permet de copier son adresse. La duplication d'un groupe signale aussi les adresses qui chevauchent des variables existantes.");
             break;
     }
