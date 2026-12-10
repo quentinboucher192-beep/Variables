@@ -209,11 +209,25 @@ public:
 
     // recherche
     struct Match { RowKey row; int col; std::string text; };
-    struct FindOptions { bool matchCase = false, wholeWord = false, regex = false, includeCollapsed = true; int colId = -1; bool selectionOnly = false; };
+    struct FindOptions {
+        bool matchCase = false, wholeWord = false, regex = false, includeCollapsed = true;
+        int colId = -1;
+        bool selectionOnly = false;          // seulement dans scopeRows × scopeCols (sélection figée à l'ouverture)
+        std::set<std::string> scopeRows;     // RowKey::str() des lignes sélectionnées
+        std::set<int> scopeCols;             // colonnes sélectionnées
+    };
+    bool inScope(const RowKey& k, int col, const FindOptions& o) const;
     std::vector<Match> find(const std::string& what, const FindOptions& o) const;
     int replaceAll(const std::string& what, const std::string& with, const FindOptions& o);
     bool replaceOne(const Match& m, const std::string& what, const std::string& with, const FindOptions& o);
     std::string revealRow(const RowKey& k);   // déplie les parents pour afficher la ligne
+
+    // tri des variables (l'ordre du fichier change ; Ctrl+Z l'annule). Clés : (colonne, croissant) ;
+    // colonne SORT_IMPORT = ordre d'import. ids vides = toutes les variables, sinon seulement celles-ci, dans leurs places.
+    static constexpr int SORT_IMPORT = -100;
+    struct SortKey { int colId = 0; bool ascending = true; };
+    int sortVariables(const std::vector<SortKey>& keys, const std::vector<uint64_t>& ids = {});
+    int compareForSort(const RowKey& a, const RowKey& b, int colId) const;   // <0, 0, >0 (vides en dernier : géré par l'appelant)
 
     // validation
     uint64_t revision = 0;   // +1 à chaque validation (donc après chaque modification)

@@ -585,6 +585,60 @@ static void testMemoryMap(const std::string& fixture) {
     CHECK(f.memorySpans().size() > 300);
 }
 
+static std::string namesOf(const Sheet& sh) {
+    std::string r;
+    for (auto& v : sh.doc.vars) r += (r.empty() ? "" : ",") + v.name;
+    return r;
+}
+
+static void testSortAndScope() {
+    Sheet sh;
+    if (!loadSheet(sh, groupXsy(var("E10", "INT", "%MW5", "b") + var("E2", "DINT", "%MD4", "") + var("e1", "INT", "%MW3", "a") +
+                               var("X", "INT", "", "c") + var("E9", "INT", "%MW10.2", "a")))) return;
+    // nom : ordre naturel, sans casse
+    CHECK_EQ(sh.sortVariables({{0, true}}), 5);
+    CHECK_EQ(namesOf(sh), std::string("e1,E2,E9,E10,X"));
+    sh.sortVariables({{0, false}});
+    CHECK_EQ(namesOf(sh), std::string("X,E10,E9,E2,e1"));
+    // adresse : position réelle (%MD4 = %MW4..5), vides en dernier même en décroissant
+    sh.sortVariables({{2, true}});
+    CHECK_EQ(namesOf(sh), std::string("e1,E2,E10,E9,X"));
+    sh.sortVariables({{2, false}});
+    CHECK_EQ(namesOf(sh), std::string("E9,E10,E2,e1,X"));
+    // deux clés : commentaire puis nom
+    sh.sortVariables({{4, true}, {0, true}});
+    CHECK_EQ(namesOf(sh), std::string("e1,E9,E10,X,E2"));
+    // annuler
+    CHECK(sh.undo());
+    CHECK_EQ(namesOf(sh), std::string("E9,E10,E2,e1,X"));
+    // seulement certaines variables : les autres gardent leur place
+    std::vector<uint64_t> part{sh.doc.vars[0].id, sh.doc.vars[2].id, sh.doc.vars[3].id};   // E9, E2, e1
+    sh.sortVariables({{0, true}}, part);
+    CHECK_EQ(namesOf(sh), std::string("e1,E10,E2,E9,X"));
+    // ordre d'import
+    sh.sortVariables({{Sheet::SORT_IMPORT, true}});
+    CHECK_EQ(namesOf(sh), std::string("E10,E2,e1,X,E9"));
+    // l'ordre est conservé à l'export
+    sh.sortVariables({{0, true}});
+    Sheet re;
+    if (loadSheet(re, sh.save())) CHECK_EQ(namesOf(re), std::string("e1,E2,E9,E10,X"));
+
+    // rechercher / remplacer dans la sélection seulement
+    Sheet::FindOptions o;
+    auto all = sh.find("a", o);   // commentaires "a" ×2 + noms ? non : "a" dans les commentaires
+    o.selectionOnly = true;
+    o.scopeCols = {4};
+    o.scopeRows = {RowKey{sh.doc.vars[0].id, ""}.str(), RowKey{sh.doc.vars[1].id, ""}.str()};   // e1, E2
+    auto in = sh.find("a", o);
+    CHECK_EQ(in.size(), (size_t)1);                    // seul e1 a « a » dans la sélection
+    CHECK(all.size() > in.size());
+    CHECK_EQ(sh.replaceAll("a", "z", o), 1);
+    CHECK_EQ(sh.doc.vars[0].comment, std::string("z"));
+    CHECK_EQ(sh.doc.vars[2].comment, std::string("a"));   // E9, hors sélection : intact
+    o.scopeCols = {0};
+    CHECK_EQ(sh.find("E", o).size(), (size_t)2);          // noms e1, E2 seulement
+}
+
 int main(int argc, char** argv) {
     std::string path = argc > 1 ? argv[1] : "tests/fixtures/variables.XSY";
     testRoundtripSmall();
@@ -600,6 +654,7 @@ int main(int argc, char** argv) {
     testElementComments();
     testGroupDuplicate();
     testMemoryMap(path);
+    testSortAndScope();
     testClipboard();
     testFindReplace();
     testValidation();

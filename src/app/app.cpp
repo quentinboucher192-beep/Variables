@@ -91,7 +91,16 @@ struct State {
     std::vector<std::string> recent;
     // dialogues
     bool openDup = false, openSize = false, openConvert = false, openPasteMap = false, openRename = false, openAttr = false,
-         openAbout = false, openPathPrompt = false, openUnsaved = false, openGoto = false;
+         openAbout = false, openPathPrompt = false, openUnsaved = false, openGoto = false, openSort = false;
+    // tri
+    int sortCol = -1;
+    bool sortAsc = true;
+    uint64_t sortRev = 0;          // révision de la feuille juste après le tri (l'indicateur disparaît à la modification suivante)
+    struct SortLevel { int colId = 0; bool asc = true; bool on = false; };
+    SortLevel sortLevels[3];
+    bool sortSelOnly = false;
+    // rechercher dans la sélection
+    std::string findScopeLabel;
     bool showFind = false, findReplaceMode = false, findFocus = false;
     bool showHelp = false;
     // carte mémoire
@@ -671,11 +680,71 @@ void cmdToggle(bool open) {
     }
 }
 
+// ------------------------------------------------------------------ tri
+
+void doSort(const std::vector<Sheet::SortKey>& keys, bool selectionOnly) {
+    Sheet& sh = st.sheet;
+    std::vector<uint64_t> ids;
+    if (selectionOnly) {
+        for (uint64_t id : selectedVarIds()) ids.push_back(id);
+        if (ids.size() < 2) { toast("Sélectionnez au moins deux variables à trier.", true); return; }
+    }
+    RowKey keep = curRow() ? curRow()->key : RowKey{};
+    int n = sh.sortVariables(keys, ids);
+    if (n == 0) { toast("Déjà dans cet ordre."); return; }
+    afterChange();
+    if (selectionOnly) {   // la sélection suit les variables triées
+        int r0 = INT_MAX, r1 = -1;
+        for (uint64_t id : ids) { int r = sh.rowOf(RowKey{id, ""}); if (r >= 0) { r0 = std::min(r0, r); r1 = std::max(r1, r); } }
+        if (r1 >= 0) { st.anchor.row = r0; st.cur.row = r1; }
+    } else if (!keep.path.empty() || keep.var) {
+        int r = sh.rowOf(RowKey{keep.var, ""});
+        if (r >= 0) { st.anchor.row = st.cur.row = r; st.scrollToRow = r; }
+    }
+    if (keys.size() == 1) { st.sortCol = keys[0].colId; st.sortAsc = keys[0].ascending; } else st.sortCol = -1;
+    st.sortRev = sh.revision;
+    std::string what;
+    for (auto& k : keys) {
+        const Column* c = sh.column(k.colId);
+        what += (what.empty() ? "" : ", puis ") + (k.colId == Sheet::SORT_IMPORT ? std::string("ordre d'import") : c ? c->title : columnLetters(k.colId)) +
+                (k.colId == Sheet::SORT_IMPORT ? "" : (k.ascending ? " ↑" : " ↓"));
+    }
+    toast(std::to_string(n) + " variable(s) triée(s)" + (selectionOnly ? " (sélection)" : "") + " par " + what + " — Ctrl+Z pour annuler.");
+}
+
+void sortByColumn(int colId, bool asc) { doSort({{colId, asc}}, false); }
+
+void openSortDialog(int colId) {
+    st.sortLevels[0] = {colId >= 0 ? colId : 0, true, true};
+    st.sortLevels[1] = {2, true, false};
+    st.sortLevels[2] = {0, true, false};
+    st.sortSelOnly = selectedVarIds().size() > 1 && selR0() != selR1();
+    st.openSort = true;
+}
+
+// fige la sélection actuelle comme portée de Ctrl+F / Ctrl+H
+void captureFindScope() {
+    Sheet& sh = st.sheet;
+    st.findOpt.scopeRows.clear();
+    st.findOpt.scopeCols.clear();
+    for (int r = selR0(); r <= selR1() && r < (int)sh.rows.size(); ++r) st.findOpt.scopeRows.insert(sh.rows[r].key.str());
+    for (int c = selC0(); c <= selC1() && c < (int)st.vis.size(); ++c) st.findOpt.scopeCols.insert(st.vis[c]);
+    if (sh.rows.empty() || st.vis.empty()) { st.findScopeLabel = ""; return; }
+    std::string a = columnLetters(st.vis[selC0()]) + std::to_string(selR0() + 1), b = columnLetters(st.vis[selC1()]) + std::to_string(selR1() + 1);
+    st.findScopeLabel = a + ":" + b + "  (" + std::to_string(selR1() - selR0() + 1) + " ligne(s) × " + std::to_string(selC1() - selC0() + 1) + " colonne(s))";
+}
+
 void openFind(bool replace) {
+    // une plage sélectionnée (plus d'une cellule) : on cherche dedans, comme Excel
+    bool range = selR0() != selR1() || selC0() != selC1();
+    if (range) { captureFindScope(); st.findOpt.selectionOnly = true; }
+    else if (!st.showFind) st.findOpt.selectionOnly = false;
+    st.findResults.clear();
+    st.findIndex = -1;
     st.showFind = true;
     st.findReplaceMode = replace;
     st.findFocus = true;
-    if (!st.findBuf[0] && curRow()) {
+    if (!st.findBuf[0] && curRow() && !range) {
         std::string v = st.sheet.value(curRow()->key, curColId());
         if (v.size() < sizeof st.findBuf && v.find('\n') == std::string::npos) std::snprintf(st.findBuf, sizeof st.findBuf, "%s", v.c_str());
     }
@@ -781,6 +850,20 @@ void contextMenuItems() {
 
 void headerMenu() {
     if (!ImGui::BeginPopup("##header")) return;
+    {
+        const Column* c = st.sheet.column(st.headerCol);
+        std::string t = c ? c->title : "";
+        bool multi = selectedVarIds().size() > 1 && selR0() != selR1();
+        if (menuItem(("Trier par " + t + " : croissant (A → Z, 0 → 9)").c_str())) doSort({{st.headerCol, true}}, false);
+        if (menuItem(("Trier par " + t + " : décroissant (Z → A, 9 → 0)").c_str())) doSort({{st.headerCol, false}}, false);
+        if (multi) {
+            if (menuItem("Trier seulement la sélection : croissant")) doSort({{st.headerCol, true}}, true);
+            if (menuItem("Trier seulement la sélection : décroissant")) doSort({{st.headerCol, false}}, true);
+        }
+        if (menuItem("Tri personnalisé (plusieurs colonnes)…")) openSortDialog(st.headerCol);
+        if (menuItem("Revenir à l'ordre d'import")) doSort({{Sheet::SORT_IMPORT, true}}, false);
+        ImGui::Separator();
+    }
     ImGui::PushFont(fBold);
     ImGui::TextUnformatted("Colonnes affichées");
     ImGui::PopFont();
@@ -826,6 +909,9 @@ void mainMenu() {
     if (ImGui::BeginMenu("Édition", hs)) {
         if (menuItem("Annuler", "Ctrl+Z", false, st.sheet.canUndo())) cmdUndo();
         if (menuItem("Rétablir", "Ctrl+Y", false, st.sheet.canRedo())) cmdRedo();
+        ImGui::Separator();
+        if (menuItem("Trier…", "Ctrl+Maj+T")) openSortDialog(curColId());
+        if (menuItem("Revenir à l'ordre d'import")) doSort({{Sheet::SORT_IMPORT, true}}, false);
         ImGui::Separator();
         contextMenuItems();
         ImGui::Separator();
@@ -982,6 +1068,7 @@ void drawCell(int r, int vi, int colId, const Row& row) {
     ImU32 fg = editable ? C_TEXT : C_DIM;
     bool inherited = col && col->kind == ColKind::Comment && sh.inheritedComment(row.key);   // texte venant du type
     if (inherited) fg = C_DIM;
+    if (!sel && st.showFind && st.findOpt.selectionOnly && sh.inScope(row.key, colId, st.findOpt)) bg = C_TIP;   // portée de la recherche
     if (sel) bg = C_SEL;
     if (iss) { bg = iss->sev == Severity::Error ? C_RED : C_AMBER; fg = iss->sev == Severity::Error ? C_REDTEXT : C_TEXT; }
     dl->AddRectFilled(rc.Min, rc.Max, bg);
@@ -1347,13 +1434,39 @@ void grid() {
             if (!sh.columns[i].visible || !ImGui::TableSetColumnIndex((int)i + 1)) continue;
             ImGui::PushFont(fBold);
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6 * S, 4 * S));
+            ImGui::PushStyleColor(ImGuiCol_HeaderHovered, v4(C_SEL));   // texte noir lisible au survol
+            ImGui::PushStyleColor(ImGuiCol_HeaderActive, v4(C_SEL));
             ImGui::TableHeader(ImGui::TableGetColumnName((int)i + 1));
+            ImGui::PopStyleColor(2);
             ImGui::PopStyleVar();
             ImGui::PopFont();
             ImRect hr(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
             bevel(hr, true);
-            if (ImGui::IsItemClicked(1)) { st.headerCol = sh.columns[i].id; ImGui::OpenPopup("##header"); }
-            if (ImGui::IsItemClicked(0) && !sh.rows.empty()) {   // sélectionne la colonne
+            // bouton de tri (triangles dessinés) à droite de l'en-tête
+            int cid = sh.columns[i].id;
+            ImRect sr(ImVec2(hr.Max.x - 18 * S, hr.Min.y), hr.Max);
+            bool hoverHdr = ImGui::IsItemHovered();
+            bool hoverSort = hoverHdr && sr.Contains(ImGui::GetMousePos());
+            bool sorted = st.sortCol == cid && st.sortRev == sh.revision;
+            {
+                ImDrawList* hdl = ImGui::GetWindowDrawList();
+                ImVec2 c((sr.Min.x + sr.Max.x) * 0.5f, (sr.Min.y + sr.Max.y) * 0.5f);
+                float w = 4 * S;
+                if (hoverSort) hdl->AddRectFilled(sr.Min + ImVec2(1, 2), sr.Max - ImVec2(2, 2), C_SEL);
+                if (sorted) {
+                    if (st.sortAsc) hdl->AddTriangleFilled(c + ImVec2(-w, w * 0.6f), c + ImVec2(w, w * 0.6f), c + ImVec2(0, -w * 0.9f), C_ACCENT);
+                    else hdl->AddTriangleFilled(c + ImVec2(-w, -w * 0.6f), c + ImVec2(w, -w * 0.6f), c + ImVec2(0, w * 0.9f), C_ACCENT);
+                } else if (hoverHdr) {
+                    ImU32 col = hoverSort ? C_ACCENT : C_MID;
+                    hdl->AddTriangleFilled(c + ImVec2(-w * 0.8f, -1.5f * S), c + ImVec2(w * 0.8f, -1.5f * S), c + ImVec2(0, -w * 1.4f), col);
+                    hdl->AddTriangleFilled(c + ImVec2(-w * 0.8f, 1.5f * S), c + ImVec2(w * 0.8f, 1.5f * S), c + ImVec2(0, w * 1.4f), col);
+                }
+            }
+            if (hoverSort) ImGui::SetTooltip(sorted ? (st.sortAsc ? "Trié croissant — clic : décroissant" : "Trié décroissant — clic : croissant")
+                                                    : "Trier les variables selon cette colonne (clic droit : plus d'options)");
+            if (ImGui::IsItemClicked(1)) { st.headerCol = cid; ImGui::OpenPopup("##header"); }
+            if (ImGui::IsItemClicked(0) && hoverSort) sortByColumn(cid, sorted ? !st.sortAsc : true);
+            else if (ImGui::IsItemClicked(0) && !sh.rows.empty()) {   // sélectionne la colonne
                 int vi = (int)(std::find(st.vis.begin(), st.vis.end(), sh.columns[i].id) - st.vis.begin());
                 st.anchor = {0, vi};
                 st.cur = {(int)sh.rows.size() - 1, vi};
@@ -1553,6 +1666,55 @@ void labelCol(const char* l) {
 
 void dialogs() {
     Sheet& sh = st.sheet;
+    // ----- trier
+    if (beginModal("Trier les variables", st.openSort, 620)) {
+        std::vector<std::string> names;
+        std::vector<int> ids;
+        for (auto& c : sh.columns) { names.push_back(columnLetters(c.id) + " · " + c.title); ids.push_back(c.id); }
+        names.push_back("Ordre d'import");
+        ids.push_back(Sheet::SORT_IMPORT);
+        const char* lv[] = {"Trier par", "puis par", "puis par"};
+        for (int L = 0; L < 3; ++L) {
+            auto& sl = st.sortLevels[L];
+            ImGui::PushID(L);
+            if (L > 0) { ImGui::Checkbox("##on", &sl.on); ImGui::SameLine(); }
+            else { sl.on = true; ImGui::Dummy(ImVec2(ImGui::GetFrameHeight(), 0)); ImGui::SameLine(); }
+            ImGui::BeginDisabled(!sl.on);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(lv[L]);
+            ImGui::SameLine(140 * S);
+            int ci = (int)(std::find(ids.begin(), ids.end(), sl.colId) - ids.begin());
+            if (ci >= (int)ids.size()) ci = 0;
+            ImGui::SetNextItemWidth(250 * S);
+            if (ImGui::BeginCombo("##c", names[ci].c_str())) {
+                for (size_t i = 0; i < names.size(); ++i) if (ImGui::Selectable(names[i].c_str(), (int)i == ci)) sl.colId = ids[i];
+                ImGui::EndCombo();
+            }
+            ImGui::SameLine();
+            if (ImGui::RadioButton("croissant", sl.asc)) sl.asc = true;
+            ImGui::SameLine();
+            if (ImGui::RadioButton("décroissant", !sl.asc)) sl.asc = false;
+            ImGui::EndDisabled();
+            ImGui::PopID();
+        }
+        int nsel = (int)selectedVarIds().size();
+        ImGui::BeginDisabled(nsel < 2);
+        ImGui::Checkbox(("Seulement les variables sélectionnées (" + std::to_string(nsel) + ") ; les autres restent en place").c_str(), &st.sortSelOnly);
+        ImGui::EndDisabled();
+        if (nsel < 2) st.sortSelOnly = false;
+        textDim("Tri stable, ordre naturel (E2 avant E10), nombres comparés comme des nombres, cellules vides en dernier. "
+                "Adresses : par zone puis par position réelle (%%MD4 entre %%MW3 et %%MW5). Les éléments restent sous leur variable. "
+                "L'ordre change aussi dans le XSY exporté ; Ctrl+Z annule.");
+        if (btn("Trier", true, ImVec2(110 * S, 0))) {
+            std::vector<Sheet::SortKey> keys;
+            for (auto& sl : st.sortLevels) if (sl.on) keys.push_back({sl.colId, sl.asc});
+            doSort(keys, st.sortSelOnly);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (btn("Annuler", false, ImVec2(110 * S, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
     // ----- dupliquer le groupe × N
     if (beginModal("Dupliquer le groupe × N", st.openDup, 1000, true)) {
         std::vector<const Variable*> g;
@@ -1943,6 +2105,21 @@ void findWindow() {
     ImGui::Checkbox("Mot entier", &st.findOpt.wholeWord); ImGui::SameLine();
     ImGui::Checkbox("Expression régulière", &st.findOpt.regex);
     ImGui::Checkbox("Chercher aussi dans les éléments repliés", &st.findOpt.includeCollapsed);
+    {
+        bool was = st.findOpt.selectionOnly;
+        ImGui::Checkbox("Dans la sélection seulement", &st.findOpt.selectionOnly);
+        if (st.findOpt.selectionOnly && (!was && st.findOpt.scopeRows.empty())) captureFindScope();
+        if (st.findOpt.selectionOnly != was) { st.findResults.clear(); st.findIndex = -1; }
+        if (st.findOpt.selectionOnly) {
+            ImGui::SameLine();
+            ImGui::PushFont(fMono);
+            ImGui::TextUnformatted(st.findScopeLabel.c_str());
+            ImGui::PopFont();
+            ImGui::SameLine();
+            if (btn("Reprendre la sélection actuelle")) { captureFindScope(); st.findResults.clear(); st.findIndex = -1; }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("La sélection est figée à l'ouverture (le curseur se déplace sur les résultats).\nSélectionnez une autre plage dans la grille puis cliquez ici.");
+        }
+    }
     if (enter || btn("Rechercher", true)) { runFind(); gotoFind(0); }
     ImGui::SameLine();
     if (btn("← Précédent", false, ImVec2(0, 0), !st.findResults.empty())) gotoFind(st.findIndex - 1);
@@ -2558,7 +2735,7 @@ void helpWindow() {
     ImGui::PopStyleColor();
     if (!vis) { ImGui::End(); return; }
     if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) st.showHelp = false;
-    const char* sections[] = {"Démarrage rapide", "Raccourcis clavier", "Formules", "Étirer et dupliquer", "Tableaux, DDT et DFB", "Presse-papier et Excel", "Rechercher / remplacer", "Exporter le XSY", "Carte mémoire"};
+    const char* sections[] = {"Démarrage rapide", "Raccourcis clavier", "Formules", "Étirer et dupliquer", "Tableaux, DDT et DFB", "Presse-papier et Excel", "Rechercher, remplacer, trier", "Exporter le XSY", "Carte mémoire"};
     ImGui::BeginChild("##hnav", ImVec2(210 * S, 0), ImGuiChildFlags_Borders);
     ImGui::SetNextItemWidth(-1);
     ImGui::InputTextWithHint("##hs", "Rechercher une formule…", st.helpSearch, sizeof st.helpSearch);
@@ -2592,7 +2769,7 @@ void helpWindow() {
                            {"Échap", "Annuler la saisie"}, {"Suppr", "Effacer les cellules sélectionnées"}, {"Ctrl+C / Ctrl+X / Ctrl+V", "Copier / couper / coller (compatible Excel, Bloc-notes)"},
                            {"Ctrl+Maj+V", "Coller les valeurs seules"}, {"Ctrl+Alt+V", "Coller comme nouvelles variables (choix des colonnes)"},
                            {"Ctrl+D / Ctrl+Maj+D", "Dupliquer la sélection / dupliquer le groupe × N"}, {"Ctrl+B", "Remplir vers le bas"}, {"Ctrl++ / Ctrl+-", "Insérer / supprimer une ligne"},
-                           {"Ctrl+A", "Tout sélectionner"}, {"Ctrl+F / Ctrl+H", "Rechercher / remplacer"}, {"Ctrl+M", "Carte mémoire"}, {"F1", "Cette aide"},
+                           {"Ctrl+A", "Tout sélectionner"}, {"Ctrl+F / Ctrl+H", "Rechercher / remplacer"}, {"Ctrl+M", "Carte mémoire"}, {"Ctrl+Maj+T", "Trier…"}, {"F1", "Cette aide"},
                            {"Clic droit (cellule)", "Menu : insérer, dupliquer, taille du tableau, attributs…"}, {"Clic droit (en-tête)", "Afficher / masquer les colonnes"}});
             break;
         case 2: {
@@ -2654,6 +2831,8 @@ void helpWindow() {
             break;
         case 6:
             helpText("Ctrl+F ouvre la recherche, Ctrl+H la recherche et le remplacement. Options : respecter la casse, mot entier, expression régulière, colonne précise, et recherche dans les éléments repliés (valeurs initiales des tableaux et des DDT). Cliquez un résultat pour l'afficher : les parents se déplient. Remplacer tout s'annule d'un seul Ctrl+Z.");
+            helpText("Dans la sélection : sélectionnez une plage (plusieurs lignes et/ou colonnes) puis Ctrl+F ou Ctrl+H — la case « Dans la sélection seulement » est cochée et la plage est figée (teintée en jaune pâle dans la grille), même quand le curseur saute d'un résultat à l'autre. « Reprendre la sélection actuelle » change de plage. Les éléments repliés d'une variable sélectionnée sont compris dans la plage.");
+            helpText("Trier : petit triangle à droite de chaque en-tête de colonne (clic : croissant, puis décroissant), ou clic droit sur l'en-tête (trier toute la liste, seulement la sélection, tri personnalisé, revenir à l'ordre d'import), ou Édition › Trier… (Ctrl+Maj+T) pour trier sur 3 colonnes. Ordre naturel (E2 avant E10), nombres comparés comme des nombres, cellules vides en dernier, adresses par zone puis position réelle. Les éléments restent sous leur variable ; l'ordre change aussi dans le XSY exporté ; Ctrl+Z annule.");
             break;
         case 7:
             helpText("Fichier › Exporter le XSY… écrit un fichier UTF-8 avec fins de ligne Windows, identique à l'original pour tout ce qui n'a pas été modifié (vérifié octet par octet). Les variables modifiées sont réécrites dans le format de Control Expert.");
@@ -2687,6 +2866,7 @@ void globalShortcuts() {
     if (ImGui::IsKeyPressed(ImGuiKey_F, false)) openFind(false);
     if (ImGui::IsKeyPressed(ImGuiKey_H, false)) openFind(true);
     if (ImGui::IsKeyPressed(ImGuiKey_M, false)) st.showMap = !st.showMap;
+    if (io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_T, false)) openSortDialog(curColId());
     if (!textActive && !st.editing) {
         if (ImGui::IsKeyPressed(ImGuiKey_Z, true)) cmdUndo();
         if (ImGui::IsKeyPressed(ImGuiKey_Y, true)) cmdRedo();

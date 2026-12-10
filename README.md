@@ -59,6 +59,7 @@ Aide complète dans l'application : **F1** (raccourcis, formules avec exemples, 
 | Ctrl+Maj+V | Coller les valeurs seules |
 | Ctrl+Alt+V | Coller comme nouvelles variables |
 | Ctrl+M | Carte mémoire |
+| Ctrl+Maj+T | Trier (jusqu'à 3 colonnes) |
 | Ctrl+D / Ctrl+Maj+D | Dupliquer la sélection (bloc, numéros continués) / dupliquer le groupe × N |
 | Ctrl+B | Remplir vers le bas |
 | Ctrl++ / Ctrl+- (pavé numérique) | Insérer / supprimer une ligne |
@@ -89,6 +90,17 @@ Adresses : **À la suite** continue chaque zone selon la taille du type (`%MW10.
 voie en `%MW20` : `=20+ENT(R*2/16)` et `=MOD(R*2;16)`. L'aperçu signale en ambre les noms déjà pris
 (suffixe `_2`) et les adresses déjà utilisées, en rouge les formules invalides. **Ctrl+D** fait une copie du
 bloc juste en dessous avec les règles par défaut (E1, E2 → E3, E4) ; Ctrl+Z annule.
+
+## Rechercher dans la sélection, trier
+
+- **Ctrl+F / Ctrl+H dans une sélection** : sélectionnez une plage puis Ctrl+F ou Ctrl+H ; « Dans la sélection
+  seulement » est coché et la plage est figée (teintée en jaune pâle) pendant qu'on parcourt les résultats.
+  *Remplacer tout* ne touche que cette plage. « Reprendre la sélection actuelle » pour en changer.
+- **Trier** : triangle à droite de chaque en-tête (croissant / décroissant), clic droit sur l'en-tête
+  (toute la liste, seulement la sélection, tri personnalisé, retour à l'ordre d'import), ou **Édition › Trier…**
+  (Ctrl+Maj+T) sur 3 colonnes. Ordre naturel (E2 avant E10), nombres comparés comme des nombres, vides en dernier,
+  adresses par zone puis position réelle (`%MD4` entre `%MW3` et `%MW5`). L'ordre est repris dans le XSY exporté ;
+  Ctrl+Z annule.
 
 ## Carte mémoire et chevauchements
 

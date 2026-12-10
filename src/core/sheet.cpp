@@ -1601,10 +1601,23 @@ static bool matchText(const std::string& text, const std::string& what, const Sh
     return false;
 }
 
+bool Sheet::inScope(const RowKey& k, int col, const FindOptions& o) const {
+    if (!o.selectionOnly) return true;
+    if (!o.scopeCols.count(col)) return false;
+    if (o.scopeRows.count(k.str())) return true;
+    // élément replié d'une variable sélectionnée : compris dans la sélection
+    if (!k.path.empty()) {
+        RowKey vk{k.var, ""};
+        if (o.scopeRows.count(vk.str()) && !expanded.count(vk.str())) return true;
+    }
+    return false;
+}
+
 std::vector<Sheet::Match> Sheet::find(const std::string& what, const FindOptions& o) const {
     std::vector<Match> out;
     auto test = [&](const RowKey& k, int col) {
         if (o.colId >= 0 && col != o.colId) return;
+        if (!inScope(k, col, o)) return;
         std::string v = value(k, col);
         if (matchText(v, what, o)) out.push_back({k, col, v});
     };
@@ -1675,6 +1688,102 @@ int Sheet::replaceAll(const std::string& what, const std::string& with, const Fi
     rebuildRows();
     validate();
     return n;
+}
+
+// ------------------------------------------------------------------ tri
+
+// Comparaison naturelle sans casse : E2 < E10, %MW10.2 < %MW10.10
+static int naturalCompare(const std::string& a, const std::string& b) {
+    size_t i = 0, j = 0;
+    while (i < a.size() && j < b.size()) {
+        unsigned char x = (unsigned char)a[i], y = (unsigned char)b[j];
+        if (std::isdigit(x) && std::isdigit(y)) {
+            size_t i2 = i, j2 = j;
+            while (i2 < a.size() && a[i2] == '0') ++i2;
+            while (j2 < b.size() && b[j2] == '0') ++j2;
+            size_t ie = i2, je = j2;
+            while (ie < a.size() && std::isdigit((unsigned char)a[ie])) ++ie;
+            while (je < b.size() && std::isdigit((unsigned char)b[je])) ++je;
+            if (ie - i2 != je - j2) return ie - i2 < je - j2 ? -1 : 1;   // plus de chiffres = plus grand
+            int c = a.compare(i2, ie - i2, b, j2, je - j2);
+            if (c) return c < 0 ? -1 : 1;
+            i = ie; j = je;
+        } else {
+            int cx = std::toupper(x), cy = std::toupper(y);
+            if (cx != cy) return cx < cy ? -1 : 1;
+            ++i; ++j;
+        }
+    }
+    if (i < a.size()) return 1;
+    if (j < b.size()) return -1;
+    return 0;
+}
+
+static bool parseNumber(const std::string& s, double& v) {
+    std::string t = trim(s);
+    if (t.empty()) return false;
+    char* end = nullptr;
+    v = std::strtod(t.c_str(), &end);
+    return end && *end == 0;
+}
+
+int Sheet::compareForSort(const RowKey& a, const RowKey& b, int colId) const {
+    if (colId == SORT_IMPORT) return a.var < b.var ? -1 : a.var > b.var ? 1 : 0;
+    std::string x = value(a, colId), y = value(b, colId);
+    if (colId == COL_ADDR) {   // adresses : zone puis position réelle (%MD4 entre %MW3 et %MW5)
+        const Variable* va = doc.find(a.var);
+        const Variable* vb = doc.find(b.var);
+        MemSpan sa, sb;
+        if (va && vb && spanFor(x, va->type, sa) && spanFor(y, vb->type, sb) && sa.zone == sb.zone && sa.zone != ZoneIO) {
+            if (sa.start != sb.start) return sa.start < sb.start ? -1 : 1;
+            if (sa.wordBit != sb.wordBit) return sa.wordBit ? 1 : -1;
+            return 0;
+        }
+    }
+    double nx, ny;
+    if (parseNumber(x, nx) && parseNumber(y, ny)) return nx < ny ? -1 : nx > ny ? 1 : 0;
+    return naturalCompare(x, y);
+}
+
+int Sheet::sortVariables(const std::vector<SortKey>& keys, const std::vector<uint64_t>& ids) {
+    if (keys.empty()) return 0;
+    std::set<uint64_t> want(ids.begin(), ids.end());
+    std::vector<size_t> slots;
+    for (size_t i = 0; i < doc.vars.size(); ++i) {
+        const Variable& v = doc.vars[i];
+        if (v.type == "#ELEMENT") continue;
+        if (!want.empty() && !want.count(v.id)) continue;
+        slots.push_back(i);
+    }
+    if (slots.size() < 2) return 0;
+    std::vector<Variable> items;
+    items.reserve(slots.size());
+    for (size_t i : slots) items.push_back(doc.vars[i]);
+    // valeurs lues une fois (les formules et les colonnes de travail passent par value())
+    std::vector<size_t> order(items.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t p, size_t q) {
+        RowKey a{items[p].id, ""}, b{items[q].id, ""};
+        for (auto& k : keys) {
+            if (k.colId != SORT_IMPORT) {   // cellules vides toujours en dernier
+                bool ea = trim(value(a, k.colId)).empty(), eb = trim(value(b, k.colId)).empty();
+                if (ea != eb) return eb;
+                if (ea) continue;
+            }
+            int c = compareForSort(a, b, k.colId);
+            if (c) return k.ascending ? c < 0 : c > 0;
+        }
+        return false;
+    });
+    bool same = true;
+    for (size_t i = 0; i < order.size(); ++i) if (order[i] != i) { same = false; break; }
+    if (same) return 0;
+    checkpoint("Trier");
+    for (size_t i = 0; i < slots.size(); ++i) doc.vars[slots[i]] = std::move(items[order[i]]);
+    modified = true;
+    rebuildRows();
+    validate();
+    return (int)slots.size();
 }
 
 // ------------------------------------------------------------------ validation
