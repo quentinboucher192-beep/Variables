@@ -125,7 +125,7 @@ bool Document::load(const std::string& text, Document& d, std::string& err) {
         err = "XML invalide ligne " + std::to_string(xe.line) + " : " + xe.message;
         return false;
     }
-    if (root.name != "VariablesExchangeFile" && root.name != "FEFExchangeFile") {
+    if (root.name != "VariablesExchangeFile" && root.name != "FEFExchangeFile" && root.name != "ZEFExchangeFile") {
         err = "ce n'est pas un fichier d'échange de variables Control Expert (racine <" + root.name + ">)";
         return false;
     }

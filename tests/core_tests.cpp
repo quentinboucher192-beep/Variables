@@ -7,6 +7,9 @@
 #include "document.h"
 #include "formula.h"
 #include "project.h"
+#include "codesearch.h"
+#include "ladder.h"
+#include "sfc.h"
 #include "miniz.h"
 #include <cstring>
 #include "sheet.h"
@@ -1029,6 +1032,345 @@ static void testProject(const std::string& path) {
     }
 }
 
+
+// ------------------------------------------------------------------ ZEF avec unités de programmation
+static void testUnits(const std::string& path) {
+    std::string zef = readAll(path);
+    if (zef.empty()) { std::printf("  (pas de %s : test des unités ignoré)\n", path.c_str()); return; }
+    Project p;
+    Document d;
+    std::string err;
+    CHECK(Project::load(zef, p, d, err));
+    if (!err.empty()) std::printf("  %s\n", err.c_str());
+    CHECK(p.zipped);
+    const std::string text = p.zip[p.zipMain].data;
+    CHECK(p.saveXef(d) == text);
+    CHECK_EQ(p.units().size(), (size_t)8);
+    int br = p.unitHeader("Brouillon");
+    CHECK(br >= 0);
+    CHECK_EQ(p.segs[br].task, std::string("MAST"));
+    CHECK_EQ(p.segs[br].order, 1);
+    CHECK_EQ(p.unitSections("Brouillon").size(), (size_t)1);
+    CHECK_EQ(p.sections().size(), (size_t)(15 + 66 + 3));
+    CHECK_EQ(p.topItems("MAST").size(), (size_t)23);
+    // le même nom de section dans plusieurs unités
+    int g1 = p.find("section", "Gen", "MESD1_BAIE_GTC"), g2 = p.find("section", "Gen", "MESD4_VENTILATION");
+    CHECK(g1 >= 0 && g2 >= 0 && g1 != g2);
+    CHECK(p.find("section", "Gen") < 0);
+    CHECK(p.nameTaken("Gen", "MESD1_BAIE_GTC"));
+    CHECK(!p.nameTaken("Gen"));
+    CHECK(p.nameTaken("MESD1_BAIE_GTC"));
+    CHECK_EQ(p.taskOf(p.segs[g1]), std::string("MAST"));
+    int pub = p.unitVars("MESD1_BAIE_GTC", "publicLocalVariables", false);
+    CHECK(pub >= 0 && !p.segs[pub].fields.empty() && p.segs[pub].fields[0].name == "WCOMM");
+    // renumérotation sans changement : identique (logicConf régénéré compris)
+    {
+        Project q = p;
+        q.renumber();
+        CHECK(q.saveXef(d) == text);
+    }
+    // ZIP : les autres fichiers sont conservés
+    {
+        std::string saved;
+        CHECK(p.save(d, saved, err));
+        Project r; Document f;
+        CHECK(Project::load(saved, r, f, err));
+        CHECK_EQ(r.zip.size(), p.zip.size());
+        bool same = r.zip.size() == p.zip.size();
+        for (size_t i = 0; same && i < r.zip.size(); ++i) same = r.zip[i].name == p.zip[i].name && r.zip[i].data == p.zip[i].data;
+        CHECK(same);
+    }
+    // monter une unité : ordre, logicConf et place dans le fichier
+    {
+        Project q = p;
+        q.moveSection(q.unitHeader("MESD2_TGBT_SECOURS"), -1);
+        CHECK_EQ(q.segs[q.unitHeader("MESD2_TGBT_SECOURS")].order, 8);
+        CHECK_EQ(q.segs[q.unitHeader("MESD1_BAIE_GTC")].order, 9);
+        CHECK(q.unitHeader("MESD2_TGBT_SECOURS") < q.unitHeader("MESD1_BAIE_GTC"));
+        std::string out = q.saveXef(d);
+        size_t a = out.find("<programUnitDesc name=\"MESD2_TGBT_SECOURS\" SectionOrder=\"8\">"), b = out.find("<programUnitDesc name=\"MESD1_BAIE_GTC\" SectionOrder=\"9\">");
+        CHECK(a != std::string::npos && b != std::string::npos && a < b);
+        CHECK(out.find("<programUnit name=\"MESD2_TGBT_SECOURS\">") < out.find("<programUnit name=\"MESD1_BAIE_GTC\">"));
+        Project r; Document f;
+        CHECK(Project::load(out, r, f, err));
+        CHECK_EQ(r.unitSections("MESD1_BAIE_GTC").size(), p.unitSections("MESD1_BAIE_GTC").size());
+        // et la redescendre : retour au texte d'origine
+        q.moveSection(q.unitHeader("MESD2_TGBT_SECOURS"), +1);
+        CHECK(q.saveXef(d) == text);
+    }
+    // sections dans une unité : ajout, duplication, déplacement, suppression
+    {
+        Project q = p;
+        int g = q.find("section", "Gen", "MESD1_BAIE_GTC");
+        int n = q.addSection("Gen_bis", Lang::ST, "", g, "MESD1_BAIE_GTC");
+        CHECK(n >= 0);
+        CHECK_EQ(q.segs[n].unit, std::string("MESD1_BAIE_GTC"));
+        CHECK_EQ(q.segs[n].order, 9);
+        CHECK(q.segs[n].raw.find(" task=") == std::string::npos);
+        CHECK(q.segs[n].lead == "\r\n\t\t");
+        int dup = q.duplicateSection(q.find("section", "REPORTS", "MESD1_BAIE_GTC"), "REPORTS_2", err);
+        CHECK(dup >= 0);
+        CHECK(q.duplicateSection(q.find("section", "REPORTS", "MESD1_BAIE_GTC"), "Gen", err) < 0);   // déjà dans l'unité
+        // même nom qu'une section d'une autre unité : permis
+        CHECK(q.addSection("Gen", Lang::LD, "", -1, "Brouillon") >= 0);
+        q.moveSection(q.find("section", "Gen_bis", "MESD1_BAIE_GTC"), -1);
+        CHECK_EQ(q.segs[q.find("section", "Gen_bis", "MESD1_BAIE_GTC")].order, 8);
+        std::string out = q.saveXef(d);
+        Project r; Document f;
+        CHECK(Project::load(out, r, f, err));
+        CHECK_EQ(r.unitSections("MESD1_BAIE_GTC").size(), p.unitSections("MESD1_BAIE_GTC").size() + 2);
+        CHECK_EQ(r.segs[r.find("section", "Gen_bis", "MESD1_BAIE_GTC")].order, 8);
+        CHECK(r.find("section", "Gen", "Brouillon") >= 0);
+        CHECK(r.segs[r.find("section", "Gen", "Brouillon")].lang == Lang::LD);
+        // la section ajoutée est bien à l'intérieur de l'unité, après les variables
+        auto kids = r.unitChildren(r.unitHeader("MESD1_BAIE_GTC"));
+        CHECK(!kids.empty() && r.segs[kids[0]].tag == "publicLocalVariables");
+        q.deleteSegment(q.find("section", "REPORTS_2", "MESD1_BAIE_GTC"));
+        q.deleteSegment(q.find("section", "Gen_bis", "MESD1_BAIE_GTC"));
+        q.deleteSegment(q.find("section", "Gen", "Brouillon"));
+        CHECK(q.saveXef(d) == text);
+    }
+    // nouvelle unité, renommage, suppression
+    {
+        Project q = p;
+        int u = q.addUnit("U_TEST", "MAST", q.find("section", "INFORMATIONS"));
+        CHECK(u >= 0);
+        CHECK_EQ(q.segs[u].order, 3);
+        CHECK_EQ(q.unitSections("U_TEST").size(), (size_t)1);
+        int v = q.unitVars("U_TEST", "privateLocalVariables", true);
+        PField fl;
+        fl.name = "Compteur";
+        fl.type = "INT";
+        fl.comment = "essai";
+        fl.dirty = true;
+        q.segs[v].fields.push_back(fl);
+        q.touchFields(v);
+        std::string out = q.saveXef(d);
+        CHECK(out.find("<programUnitDesc name=\"U_TEST\" SectionOrder=\"3\"></programUnitDesc>") != std::string::npos);
+        Project r; Document f;
+        CHECK(Project::load(out, r, f, err));
+        CHECK_EQ(r.units().size(), (size_t)9);
+        CHECK_EQ(r.segs[r.unitHeader("U_TEST")].order, 3);
+        int rv = r.unitVars("U_TEST", "privateLocalVariables", false);
+        CHECK(rv >= 0 && r.segs[rv].fields.size() == 1 && r.segs[rv].fields[0].comment == "essai");
+        CHECK(r.segs[r.unitSections("U_TEST")[0]].code.size() == 1);
+        CHECK(q.renameUnit(q.unitHeader("U_TEST"), "U_ESSAI", err));
+        CHECK(!q.renameUnit(q.unitHeader("U_ESSAI"), "MESD1_BAIE_GTC", err));
+        out = q.saveXef(d);
+        CHECK(out.find("<programUnit name=\"U_ESSAI\">") != std::string::npos);
+        CHECK(out.find("<programUnitDesc name=\"U_ESSAI\"") != std::string::npos);
+        CHECK(out.find("U_TEST") == std::string::npos);
+        q.deleteSegment(q.unitHeader("U_ESSAI"));
+        CHECK(q.saveXef(d) == text);
+        q.deleteSegment(q.unitHeader("MESD8_POSTE29"));
+        out = q.saveXef(d);
+        CHECK(out.find("<programUnit name=\"MESD8_POSTE29\">") == std::string::npos);
+        CHECK(out.find("<programUnitDesc name=\"MESD8_POSTE29\"") == std::string::npos);
+        Project r2; Document f2;
+        CHECK(Project::load(out, r2, f2, err));
+        CHECK_EQ(r2.units().size(), (size_t)7);
+    }
+    // variables publiques : modifier un commentaire garde les commentaires d'éléments
+    {
+        Project q = p;
+        int v = q.unitVars("MESD1_BAIE_GTC", "publicLocalVariables", false);
+        size_t k = 0;
+        for (; k < q.segs[v].fields.size(); ++k) if (q.segs[v].fields[k].name == "COMM_QUANTITY") break;
+        CHECK(k < q.segs[v].fields.size());
+        q.segs[v].fields[k].comment = "lecture / écriture";
+        q.segs[v].fields[k].dirty = true;
+        q.touchFields(v);
+        std::string out = q.saveXef(d);
+        CHECK(out.find("<comment>lecture / écriture</comment>") != std::string::npos);
+        CHECK(out.find("<comment>READ</comment>") != std::string::npos);
+        Project r; Document f;
+        CHECK(Project::load(out, r, f, err));
+        CHECK_EQ(r.segs[r.unitVars("MESD1_BAIE_GTC", "publicLocalVariables", false)].fields.size(), q.segs[v].fields.size());
+    }
+}
+
+// ------------------------------------------------------------------ recherche dans le code
+static void testCodeSearch(const std::string& xef, const std::string& zef) {
+    {
+        std::string code = "(* WCOMM en commentaire *)\nA := MESD1.WCOMM[INDEX_I + 1].3; // WCOMM\nT1(IN := WCOMM[0], PT := T#5S, Q => Fin);\n"
+                           "s := 'WCOMM'; x := 16#FF + %MW100[2];\nIF NOT Moteur.ETAT THEN Pompe[2].ETAT := TRUE; END_IF;\n";
+        auto ps = stPaths(code);
+        std::vector<std::string> v;
+        for (auto& p : ps) v.push_back(p.text());
+        std::string all;
+        for (auto& x : v) all += x + " ";
+        CHECK_EQ(all, std::string("A MESD1.WCOMM[INDEX_I+1].3 INDEX_I T1 WCOMM[0] Fin s x %MW100[2] Moteur.ETAT Pompe[2].ETAT "));
+        std::vector<std::string> units = {"MESD1"};
+        size_t f, c;
+        auto q = parsePathQuery("WCOMM");
+        CHECK(matchPath(ps[1], q, units, f, c) && f == 1 && c == 1);
+        CHECK(matchPath(ps[4], q, units, f, c) && f == 0);
+        CHECK(!matchPath(ps[1], q, {}, f, c));                 // MESD1 n'est pas une unité
+        CHECK(!matchPath(ps[1], parsePathQuery("WCOMM[0]"), units, f, c));
+        CHECK(matchPath(ps[4], parsePathQuery("wcomm[ 0 ]"), units, f, c));
+        CHECK(matchPath(ps[1], parsePathQuery("WCOMM[*].3"), units, f, c) && c == 3);
+        auto m = parsePathQuery(".ETAT");
+        CHECK(m.member);
+        CHECK(matchPath(ps[9], m, units, f, c) && f == 1);
+        CHECK(matchPath(ps[10], m, units, f, c) && f == 2);
+        CHECK(!matchPath(ps[0], m, units, f, c));
+        CHECK(!parsePathQuery("A +").valid());
+    }
+    std::string err;
+    {
+        std::string text = readAll(zef);
+        Project p; Document d;
+        if (!text.empty() && Project::load(text, p, d, err)) {
+            SearchOpts o;
+            auto hs = searchCode(p, "COMM_QUANTITY", o);
+            CHECK(hs.size() > 20);
+            bool qualified = false, inUnit = false;
+            for (auto& h : hs) {
+                if (h.found.rfind("MESD8_POSTE29.COMM_QUANTITY", 0) == 0) qualified = true;
+                if (!p.segs[h.seg].unit.empty() && h.found.rfind("COMM_QUANTITY", 0) == 0) inUnit = true;
+                CHECK_EQ(toUpper(p.segs[h.seg].code[h.block].text.substr(h.pos, h.len)), std::string("COMM_QUANTITY"));
+            }
+            CHECK(qualified);
+            (void)inUnit;
+            auto hm = searchCode(p, ".MOD_HEALTH", o);
+            CHECK(!hm.empty());
+            // remplacement, puis retour
+            Project q = p;
+            auto h8 = searchCode(q, "MESD8_POSTE29.COMM_INDEX", o);
+            CHECK(!h8.empty());
+            int n = replaceHits(q, h8, "MESD8_POSTE29.COMM_IDX", err);
+            CHECK_EQ(n, (int)h8.size());
+            CHECK(searchCode(q, "MESD8_POSTE29.COMM_INDEX", o).empty());
+            auto back = searchCode(q, "MESD8_POSTE29.COMM_IDX", o);
+            CHECK_EQ(back.size(), h8.size());
+            replaceHits(q, back, "MESD8_POSTE29.COMM_INDEX", err);
+            CHECK(q.saveXef(d) == p.saveXef(d));
+            SearchOpts tx;
+            tx.text = true;
+            CHECK(searchCode(p, "lecture depuis", tx).size() >= 1);   // commentaire
+        }
+    }
+    {
+        std::string text = readAll(xef);
+        Project p; Document d;
+        if (!text.empty() && Project::load(text, p, d, err)) {
+            int s4 = p.find("section", "S04_GENERAL");
+            LdGrid g = parseLd(p.segs[s4].raw);
+            std::string v;
+            for (auto& r : g.rows) for (auto& c : r) if (c.k == LdCell::Contact && v.empty() && c.var.find('.') == std::string::npos && c.var.find('[') == std::string::npos) v = c.var;
+            CHECK(!v.empty());
+            auto hs = searchCode(p, v, SearchOpts());
+            bool ld = false;
+            for (auto& h : hs) if (h.block < 0 && h.seg == s4) ld = true;
+            CHECK(ld);
+            Project q = p;
+            std::vector<CodeHit> only;
+            for (auto& h : hs) if (h.block < 0 && h.seg == s4) only.push_back(h);
+            CHECK(replaceHits(q, only, v + "_X", err) == (int)only.size());
+            auto again = searchCode(q, v + "_X", SearchOpts());
+            CHECK_EQ(again.size(), only.size());
+        }
+    }
+}
+
+// ------------------------------------------------------------------ copies avec substitution
+static void testSubst(const std::string& xef, const std::string& zef) {
+    Subst sb;
+    sb.from = {"ANT01", "MESD1"};
+    sb.to = {"ANT02", "MESD2"};
+    CHECK_EQ(substText("X_ANT01 := mesd1.Y; (* ANT01 *)", sb), std::string("X_ANT02 := MESD2.Y; (* ANT02 *)"));
+    sb.wholeWord = true;
+    CHECK_EQ(substText("X_ANT01 := ANT01;", sb), std::string("X_ANT01 := ANT02;"));
+    sb.wholeWord = false;
+    // simultané : pas de cascade
+    Subst sw;
+    sw.from = {"A1", "A2"};
+    sw.to = {"A2", "A1"};
+    CHECK_EQ(substText("A1 A2", sw), std::string("A2 A1"));
+    // XML : ni les balises, ni les entités
+    Subst sx;
+    sx.from = {"lt", "STSource", "V1"};
+    sx.to = {"XX", "ZZ", "V2"};
+    CHECK_EQ(substXml("<STSource a=\"V1\">V1 &lt; 3</STSource>", sx), std::string("<STSource a=\"V2\">V2 &lt; 3</STSource>"));
+    CHECK_EQ(seriesNext("ANT01", 1), std::string("ANT02"));
+    CHECK_EQ(seriesNext("ANT09", 1), std::string("ANT10"));
+    CHECK_EQ(seriesNext("MESD1", 5), std::string("MESD6"));
+    CHECK_EQ(seriesNext("E64A", 2), std::string("E64C"));
+    CHECK_EQ(seriesNext("POMPE", 1), std::string("POMPE"));
+    auto pf = proposeFragments("P_ANT01 := ANT01_ETAT AND MESD1.X; (* ANT07 *) Y := 12;");
+    CHECK(!pf.empty() && pf[0] == "ANT01");
+    CHECK(std::find(pf.begin(), pf.end(), "ANT07") == pf.end());
+    std::string err;
+    {
+        std::string text = readAll(zef);
+        Project p; Document d;
+        if (!text.empty() && Project::load(text, p, d, err)) {
+            int src = p.find("section", "Gestion_Pompes", "MESD6_BASSIN_CC");
+            CHECK(src >= 0);
+            Subst m;
+            m.from = {"MESD6"};
+            m.to = {"MESD9"};
+            Project q = p;
+            // même nom dans une autre unité : permis
+            int n = q.copySectionSubst(src, "Gestion_Pompes", "MESD7_BASSIN_E", "", -1, m, err);
+            CHECK(n < 0);   // déjà présent dans MESD7
+            n = q.copySectionSubst(src, "Gestion_Pompes_B", "MESD7_BASSIN_E", "", q.find("section", "Gestion_Pompes", "MESD7_BASSIN_E"), m, err);
+            CHECK(n >= 0);
+            CHECK_EQ(q.segs[n].unit, std::string("MESD7_BASSIN_E"));
+            CHECK_EQ(q.segs[n].order, q.segs[q.find("section", "Gestion_Pompes", "MESD7_BASSIN_E")].order + 1);
+            CHECK(q.segs[n].code[0].text.find("MESD6") == std::string::npos);
+            CHECK_EQ(q.segs[n].code[0].text, substText(p.segs[src].code[0].text, m));
+            // vers le programme principal (hors unité)
+            int t = q.copySectionSubst(src, "POMPES_HORS_UNITE", "", "MAST", -1, m, err);
+            CHECK(t >= 0);
+            CHECK(q.segs[t].raw.find("task=\"MAST\"") != std::string::npos);
+            std::string out = q.saveXef(d);
+            Project r; Document f;
+            CHECK(Project::load(out, r, f, err));
+            CHECK(r.find("section", "Gestion_Pompes_B", "MESD7_BASSIN_E") >= 0);
+            CHECK(r.find("section", "POMPES_HORS_UNITE") >= 0);
+            CHECK(out.find("<sectionDesc name=\"POMPES_HORS_UNITE\" SectionOrder=\"24\">") != std::string::npos);
+        }
+    }
+    {
+        std::string text = readAll(xef);
+        Project p; Document d;
+        if (!text.empty() && Project::load(text, p, d, err)) {
+            int s5 = p.find("section", "S05_SEQ_REPRISE");
+            Subst none;
+            CHECK(p.copySectionSubst(s5, "S06_SEQ", "", "MAST", s5, none, err) < 0);   // étapes en double
+            Subst m;
+            m.from = {"S05"};
+            m.to = {"S06"};
+            int n = p.copySectionSubst(s5, "S06_SEQ_REPRISE", "", "MAST", s5, m, err);
+            CHECK(n >= 0);
+            if (n < 0) std::printf("  %s\n", err.c_str());
+            else {
+                SfcChart c = parseSfc(p.segs[n].raw);
+                CHECK(c.editable && c.steps.size() == 4 && c.steps[0].name == "S06_INIT");
+            }
+            int s4 = p.find("section", "S04_GENERAL");
+            LdGrid g0 = parseLd(p.segs[s4].raw);
+            std::string v;
+            for (auto& r : g0.rows) for (auto& c : r) if (c.k == LdCell::Contact && v.empty()) v = c.var;
+            Subst l;
+            l.from = {v};
+            l.to = {v + "_BIS"};
+            int k = p.copySectionSubst(s4, "S04_BIS", "", "MAST", s4, l, err);
+            CHECK(k >= 0);
+            LdGrid g1 = parseLd(p.segs[k].raw);
+            CHECK(g1.editable);
+            bool found = false;
+            for (auto& r : g1.rows) for (auto& c : r) if (c.k == LdCell::Contact && c.var == v + "_BIS") found = true;
+            CHECK(found);
+            std::string out = p.saveXef(d);
+            Project r; Document f;
+            CHECK(Project::load(out, r, f, err));
+            CHECK(r.find("section", "S06_SEQ_REPRISE") >= 0 && r.find("section", "S04_BIS") >= 0);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     std::string path = argc > 1 ? argv[1] : "tests/fixtures/variables.XSY";
     testRoundtripSmall();
@@ -1053,6 +1395,9 @@ int main(int argc, char** argv) {
     testProject(argc > 2 ? argv[2] : "tests/fixtures/projet.XEF");
     testLadder(argc > 2 ? argv[2] : "tests/fixtures/projet.XEF");
     testSfc(argc > 2 ? argv[2] : "tests/fixtures/projet.XEF");
+    testUnits(argc > 3 ? argv[3] : "tests/fixtures/unites.ZEF");
+    testSubst(argc > 2 ? argv[2] : "tests/fixtures/projet.XEF", argc > 3 ? argv[3] : "tests/fixtures/unites.ZEF");
+    testCodeSearch(argc > 2 ? argv[2] : "tests/fixtures/projet.XEF", argc > 3 ? argv[3] : "tests/fixtures/unites.ZEF");
     std::printf("%d vérifications réussies, %d échec(s)\n", g_ok, g_fail);
     return g_fail ? 1 : 0;
 }

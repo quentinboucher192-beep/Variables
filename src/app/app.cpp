@@ -13,10 +13,12 @@
 #include <memory>
 #include "../core/sheet.h"
 #include "../core/project.h"
+#include "../core/codesearch.h"
 #include "../core/xml.h"
 #define IMGUI_DEFINE_MATH_OPERATORS
 #include "imgui.h"
 #include "imgui_internal.h"
+#include "imgui_stdlib.h"
 #include "TextEditor.h"
 #include "platform.h"
 
@@ -170,6 +172,7 @@ bool curModified();
 void markSaved();
 std::string projTitle();
 void showVarsNode();
+bool codeFindInstead(bool replace);
 void chooseAndExportProject();
 bool exportProjectTo(const std::string& path);
 void importTypesFrom(const std::string& path);
@@ -776,6 +779,7 @@ void captureFindScope() {
 }
 
 void openFind(bool replace) {
+    if (codeFindInstead(replace)) return;
     showVarsNode();
     // une plage sélectionnée (plus d'une cellule) : on cherche dedans, comme Excel
     bool range = selR0() != selR1() || selC0() != selC1();
@@ -1152,7 +1156,11 @@ void mainMenu() {
         if (menuItem("Tableaux, DDT et DFB")) { st.showHelp = true; st.helpSection = 4; }
         if (menuItem("Carte mémoire")) { st.showHelp = true; st.helpSection = 8; }
         if (menuItem("Projet XEF / ZEF")) { st.showHelp = true; st.helpSection = 9; }
-        if (menuItem("Ladder et Grafcet")) { st.showHelp = true; st.helpSection = 10; }
+        if (menuItem("Ladder (LD)")) { st.showHelp = true; st.helpSection = 10; }
+        if (menuItem("Grafcet (SFC)")) { st.showHelp = true; st.helpSection = 11; }
+        if (menuItem("Unités de programmation")) { st.showHelp = true; st.helpSection = 12; }
+        if (menuItem("Chercher dans le code (Ctrl+F)")) { st.showHelp = true; st.helpSection = 13; }
+        if (menuItem("Copies avec substitution")) { st.showHelp = true; st.helpSection = 14; }
         ImGui::Separator();
         if (menuItem("À propos de XSY Studio")) st.openAbout = true;
         ImGui::EndMenu();
@@ -2992,7 +3000,7 @@ void helpWindow() {
     ImGui::PopStyleColor();
     if (!vis) { ImGui::End(); return; }
     if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) st.showHelp = false;
-    const char* sections[] = {"Démarrage rapide", "Raccourcis clavier", "Formules", "Étirer et dupliquer", "Tableaux, DDT et DFB", "Presse-papier et Excel", "Rechercher, remplacer, trier, filtrer", "Exporter le XSY", "Carte mémoire", "Projet XEF / ZEF", "Ladder (LD)", "Grafcet (SFC)"};
+    const char* sections[] = {"Démarrage rapide", "Raccourcis clavier", "Formules", "Étirer et dupliquer", "Tableaux, DDT et DFB", "Presse-papier et Excel", "Rechercher, remplacer, trier, filtrer", "Exporter le XSY", "Carte mémoire", "Projet XEF / ZEF", "Ladder (LD)", "Grafcet (SFC)", "Unités de programmation", "Chercher dans le code", "Copies avec substitution"};
     ImGui::BeginChild("##hnav", ImVec2(210 * S, 0), ImGuiChildFlags_Borders);
     ImGui::SetNextItemWidth(-1);
     ImGui::InputTextWithHint("##hs", "Rechercher une formule…", st.helpSearch, sizeof st.helpSearch);
@@ -3119,8 +3127,26 @@ void helpWindow() {
             helpText("Ladder : choisissez un outil en haut du schéma (contact NO, NF, front montant P, front descendant N, bobine, bobine S, bobine R, liaison horizontale, liaison verticale, gomme), puis cliquez dans la grille. Après un contact ou une bobine, tapez la variable : des propositions viennent de la table des variables (BOOL et EBOOL d'abord). Une bobine est reliée automatiquement au dernier élément de sa ligne.");
             helpText("OU (branches en parallèle) : placez le second contact sur la ligne du dessous, puis l'outil Liaison verticale sur la cellule du haut, à l'endroit où les branches se rejoignent : la liaison part du bord droit de cette cellule vers la ligne du dessous. La liaison horizontale se trace aussi en glissant la souris.");
             helpText("Clic sur une cellule (outil Sélection) : son type, sa variable et sa liaison verticale se modifient à droite ; flèches pour se déplacer, Suppr pour effacer, Entrée pour saisir la variable. Clic droit : insérer ou supprimer une ligne. Les blocs (TON, TP, DFB…) et commentaires existants sont conservés et suivent les lignes insérées ; leurs paramètres (ex. PT = t#2s) se modifient dans le panneau de droite. Le panneau liste aussi ce qui est à corriger (variable manquante, bobine reliée à rien).");
+            break;
+        case 11:
             helpText("Grafcet : + Étape ajoute une étape et sa transition après l'étape choisie (cliquez une étape dans le graphe pour la choisir). Renommer dans le champ Étape, Initiale, Supprimer l'étape, + Action… (N, P1, P0, S, R) ; cliquez une action ou une transition du graphe pour écrire son code ST à droite. Une condition de transition est une expression ST (ex. GEN_REPRISE_DEMANDEE AND NOT GEN_DEF_AU). « Renvoi vers » choisit l'étape visée en fin de séquence.");
             helpText("L'éditeur de Grafcet traite les séquences simples (une colonne d'étapes terminée par un renvoi). Un Grafcet avec divergences ET / OU s'affiche, ses actions et conditions se modifient, et sa structure se modifie par la vue XML.");
+            break;
+        case 12:
+            helpText("Les unités de programmation (ZEF / XEF de M580 avec unités) apparaissent dans l'arbre, dans la tâche, à leur place dans l'ordre d'exécution, entre les sections : UNITÉ NOM (nombre de sections). La flèche déplie ses sections ; un clic sur son nom ouvre la vue de l'unité.");
+            helpText("Vue de l'unité : onglets Publiques et Privées (et Entrées / Sorties si l'unité en a), avec le même tableau que les DDT : nom, type, valeur initiale, commentaire ; les commentaires et valeurs d'éléments de tableaux sont conservés. Les variables publiques se lisent ailleurs sous la forme UNITÉ.VARIABLE. Onglet Sections : la liste dans l'ordre d'exécution (double-clic : ouvrir) ; onglet XML : le texte complet de l'unité.");
+            helpText("+ Unité crée une unité (avec une section ST « Principal ») juste après l'élément choisi. Clic droit sur une unité : renommer, monter / descendre, nouvelle section ST / LD / SFC dans l'unité, supprimer (avec ses sections). Les sections d'une unité se créent, dupliquent, renomment et déplacent comme les autres ; un même nom de section peut exister dans plusieurs unités.");
+            break;
+        case 13:
+            helpText("Ctrl+F dans l'onglet Projet (hors grille des variables) ouvre « Rechercher dans le code » : tout le code est parcouru (sections ST, actions et transitions SFC, code des DFB, sections des unités, contacts / bobines / blocs des schémas LD). Commentaires et chaînes sont ignorés, ainsi que les noms de paramètres d'un appel (IN :=).");
+            helpText("Mode Variable / membre : WCOMM trouve WCOMM, WCOMM[3], WCOMM[i].0 et UNITÉ.WCOMM ; WCOMM[3] seulement l'élément 3 ; WCOMM[*].0 le bit 0 de tous les éléments ; MOTEUR.ETAT un membre ; .ETAT le membre ETAT de n'importe quelle variable (tous les DDT). Mode Texte : recherche littérale, commentaires compris.");
+            helpText("Les résultats sont groupés par section ; un clic ouvre la section et sélectionne l'accès (ou la cellule du schéma LD). Remplacer : cochez les occurrences voulues, tapez le remplacement, « Remplacer les cochées » (une seule annulation pour tout). « Chercher dans la table des variables » lance la recherche de la grille.");
+            break;
+        case 14:
+            helpText("« Copies ×N… » (barre d'outils, clic droit sur une section, ou au-dessus du code) fait plusieurs copies avec des variables différentes. Une ligne par copie ; chaque colonne remplace un fragment de texte (ex. MESD6 → MESD7, ANT01 → ANT02). Les remplacements sont faits ensemble (A1↔A2 s'échangent bien), sans tenir compte des majuscules ; cochez « Mots entiers seulement » pour ne pas toucher les morceaux de noms.");
+            helpText("Trois façons : copier une section entière (ST, LD ou Grafcet : code, contacts, blocs, noms d'étapes) vers de nouvelles sections, dans l'unité de votre choix ; ajouter un bout de code ST à la fin de plusieurs sections existantes ; créer de nouvelles sections ST avec ce code. Depuis l'éditeur, le code proposé est la sélection (ou tout le bloc).");
+            helpText("Proposer : ajoute les morceaux de noms numérotés trouvés dans le code. Remplir en série : ligne 1 = fragment + 1, ligne 2 = + 2… (ANT01 → ANT02, ANT03 ; E64A → E64B, E64C). Coller depuis Excel : une ligne par copie, une colonne par fragment, avec en option une première colonne pour le nom de la section (ou la section cible).");
+            helpText("L'aperçu montre le code de la copie choisie et les noms inconnus du projet que la substitution a créés (variable non déclarée, membre public absent d'une unité) : à déclarer ou à corriger avant de créer. La colonne État signale les noms invalides ou déjà pris. Ctrl+Z défait toutes les copies d'un coup.");
             break;
     }
     ImGui::EndChild();

@@ -50,8 +50,28 @@ struct Segment {
     std::vector<PField> params[G_COUNT];
     bool groupDirty[G_COUNT] = {};
 
+    // unités de programmation : <programUnit name=…> est découpé en un segment d'en-tête (tag
+    // "programUnit", balise ouvrante seule), un segment par enfant (unit = nom de l'unité) et un
+    // segment de fin (tag "programUnitEnd", « </programUnit> ») ; la tâche et l'ordre de l'unité
+    // viennent de <programUnitDesc> dans logicConf.
+    std::string unit;
+
     bool isSection() const { return tag == "program" || tag == "SFCProgram"; }
+    bool isUnit() const { return tag == "programUnit"; }
+    bool isUnitEnd() const { return tag == "programUnitEnd"; }
+    bool isVarGroup() const { return !unit.empty() && (tag == "publicLocalVariables" || tag == "privateLocalVariables" || tag == "inputParameters" || tag == "outputParameters" || tag == "inOutParameters"); }
 };
+
+// substitution simultanée de fragments (copies de code avec des variables différentes) ;
+// insensible à la casse ; wholeWord : seulement des identifiants entiers
+struct Subst {
+    std::vector<std::string> from, to;
+    bool wholeWord = false;
+};
+std::string substText(const std::string& t, const Subst& s);
+std::string substXml(const std::string& xml, const Subst& s);    // textes et valeurs d'attributs seulement
+std::string seriesNext(const std::string& v, int step);          // ANT01 +1 → ANT02 ; E64A +1 → E64B
+std::vector<std::string> proposeFragments(const std::string& text, size_t max = 6);
 
 struct Module {             // configuration matérielle (lecture)
     std::string partNumber, family, version, topo, bus;
@@ -84,22 +104,39 @@ public:
     std::vector<int> sections() const;               // indices de segs, triés par tâche puis ordre
     std::vector<std::string> tasks() const;
     std::vector<int> ofTag(const std::string& tag) const;
-    int find(const std::string& tag, const std::string& name) const;   // insensible à la casse
+    // insensible à la casse ; unit = unité de programmation (vide = hors unité ; ignoré pour les types)
+    int find(const std::string& tag, const std::string& name, const std::string& unit = std::string()) const;
+    std::vector<int> units() const;                  // en-têtes d'unités, dans l'ordre d'exécution
+    std::vector<int> topItems(const std::string& task) const;   // sections hors unité + unités d'une tâche, triées
+    std::vector<int> unitChildren(int header) const; // segments d'une unité (sans en-tête ni fin), ordre du fichier
+    std::vector<int> unitSections(const std::string& unit) const;   // triées par ordre
+    int unitHeader(const std::string& unit) const;
+    int unitEnd(int header) const;
+    std::string taskOf(const Segment& s) const;      // tâche effective (celle de l'unité pour ses sections)
     std::vector<Module> modules() const;
 
     // ---- sections
-    bool nameTaken(const std::string& name) const;   // section, action/transition SFC, DDT, DFB
-    int addSection(const std::string& name, Lang lang, const std::string& task, int afterSeg = -1);
+    // section (dans son unité, ou hors unité), étape / action / transition SFC, DDT, DFB, unité
+    bool nameTaken(const std::string& name, const std::string& unit = std::string()) const;
+    int addSection(const std::string& name, Lang lang, const std::string& task, int afterSeg = -1, const std::string& unit = std::string());
     int duplicateSection(int seg, const std::string& newName, std::string& err);
+    // copie d'une section (ST, LD, SFC…) avec substitution, dans une unité (ou hors unité, tâche task),
+    // juste après afterSeg si c'est la même unité / tâche
+    int copySectionSubst(int seg, const std::string& newName, const std::string& unit, const std::string& task, int afterSeg,
+                         const Subst& sb, std::string& err);
     void deleteSegment(int seg);
     bool renameSection(int seg, const std::string& newName, std::string& err);
-    void moveSection(int seg, int delta);            // ±1 dans l'ordre d'exécution
+    void moveSection(int seg, int delta);            // ±1 dans l'ordre d'exécution (section ou unité)
+    // ---- unités de programmation
+    int addUnit(const std::string& name, const std::string& task, int afterSeg = -1);   // avec une section ST
+    bool renameUnit(int header, const std::string& newName, std::string& err);
+    int unitVars(const std::string& unit, const std::string& tag, bool create);         // publicLocalVariables…
     void setCode(int seg, int block, const std::string& text);
     bool setLd(int seg, const LdGrid& g);            // remplace le réseau LD de la section
     // remplace le graphe SFC ; les sections d'action / de condition nouvelles prennent le texte de newCode
     // (ou un texte par défaut), celles qui ne sont plus utilisées disparaissent
     bool setSfc(int seg, const SfcChart& c, std::string& err);
-    std::string uniqueName(const std::string& base) const;   // nom libre dans tout le projet (32 car. au plus)
+    std::string uniqueName(const std::string& base, const std::string& unit = std::string()) const;   // nom libre (32 car. au plus)
 
     // ---- DDT / DFB
     int addDdt(const std::string& name);
@@ -115,9 +152,13 @@ public:
     void regen(Segment& s) const;                    // réécrit le texte d'un segment modifié
     bool setRaw(int seg, const std::string& xml, std::string& err);   // XML brut d'un élément (mode expert)
     std::string ind(int level) const { return std::string(level, '\t'); }
+    int depth(const Segment& s) const { return s.unit.empty() ? 1 : 2; }   // indentation de l'élément
     void renumber();
 private:
     std::string logicXml(const Segment& lc) const;
+    void readUnitDescs();
+    bool inBox(const Segment& x, const std::string& task, const std::string& unit) const;
+    int blockEndPos() const;                         // après la dernière section / unité hors unité
 };
 
 std::string stripDfbTypeName(const std::string& t);

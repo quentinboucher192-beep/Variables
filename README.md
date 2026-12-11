@@ -154,10 +154,23 @@ Deux onglets : **Variables (XSY)** et **Projet (XEF / ZEF)**. Ouvrir un `.XEF` o
 - **DDT** : champs (nom, type, valeur initiale, commentaire). **DFB** : entrées, sorties, entrées/sorties,
   variables publiques et privées, code ST. Créer, renommer (les variables suivent), importer (`.XDD`, `.XDB`,
   `.XEF`, `.ZEF`, `.XSY`), exporter (`.XDD`, ou `.XDB` avec les DDT nécessaires).
+- **Unités de programmation** (M580) : dans l'arbre, à leur place dans l'ordre d'exécution de la tâche.
+  Variables publiques / privées éditables (commentaires et valeurs d'éléments conservés), sections propres
+  à l'unité (un même nom de section peut exister dans plusieurs unités). Créer, renommer, monter / descendre,
+  supprimer une unité ; créer, dupliquer, déplacer des sections dedans.
+- **Chercher dans le code (Ctrl+F)** : variables, éléments de tableaux et membres de DDT dans tout le code
+  (ST, SFC, DFB, unités, contacts / bobines / blocs LD), hors commentaires et chaînes. `WCOMM` trouve aussi
+  `WCOMM[3]` et `UNITÉ.WCOMM` ; `WCOMM[*].0` le bit 0 de chaque élément ; `.ETAT` ce membre de n'importe quelle
+  variable. Clic : aller au code. Remplacer dans les occurrences cochées.
+- **Copies ×N avec substitution** : une ligne par copie, une colonne par fragment remplacé (`MESD6 → MESD7`,
+  `ANT01 → ANT02`…), remplissage en série, collage depuis Excel. Copier une section entière (ST, LD, SFC)
+  vers de nouvelles sections (dans l'unité choisie), ajouter un bout de code à la fin de plusieurs sections,
+  ou créer des sections ST. Aperçu avec les noms inconnus créés par la substitution.
 - **Vue XML (expert)** pour tout élément ; annuler / rétablir sur toutes les opérations.
 - **Export** `.XEF` ou `.ZEF` selon l'extension ; ce qui n'est pas modifié est réécrit à l'octet près.
 
-Pas encore : FBD (ni affichage graphique ni création), unités de programme (M580), divergences SFC à la souris.
+Pas encore : FBD (ni affichage graphique ni création), divergences SFC à la souris, paramètres d'entrée /
+sortie des unités (affichés et modifiables s'ils sont présents, non testés faute d'exemple).
 
 ## Formules
 
@@ -290,7 +303,7 @@ cmake --build build-linux --target xsy_tests && ./build-linux/xsy_tests tests/fi
 
 | Dossier | Contenu |
 |---|---|
-| `src/core/` | Sans interface : XML, types IEC, document XSY, formules, grille (étirement, presse-papier, recherche, contrôles, annuler), projet XEF/ZEF (`project`), Ladder (`ladder`), Grafcet (`sfc`) |
+| `src/core/` | Sans interface : XML, types IEC, document XSY, formules, grille (étirement, presse-papier, recherche, contrôles, annuler), projet XEF/ZEF et unités (`project`), Ladder (`ladder`), Grafcet (`sfc`), recherche dans le code (`codesearch`) |
 | `src/app/app.cpp` | Interface (accueil, grille, dialogues, aide) |
 | `src/app/main_win32.cpp` | Lanceur Windows (Direct3D 11, boîtes de dialogue Windows, glisser-déposer) |
 | `src/app/main_sdl.cpp` | Lanceur Linux |

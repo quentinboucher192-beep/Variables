@@ -3,6 +3,8 @@
 #include <cstring>
 #include <ctime>
 #include <functional>
+#include <map>
+#include <cctype>
 #include <regex>
 #include <set>
 #include "miniz.h"
@@ -152,6 +154,8 @@ static void parseSegment(Segment& s) {
         for (int g = 0; g < G_COUNT; ++g)
             if (auto* grp = root.child(dfbGroupTag(g)))
                 for (auto& v : grp->kids) if (!v.isText && v.name == "variables") s.params[g].push_back(readField(v, s.raw));
+    } else if (s.tag == "publicLocalVariables" || s.tag == "privateLocalVariables" || s.tag == "inputParameters" || s.tag == "outputParameters" || s.tag == "inOutParameters") {
+        for (auto& v : root.kids) if (!v.isText && v.name == "variables") s.fields.push_back(readField(v, s.raw));
     } else if (s.tag == "EFSource") {
         if (auto* a = root.attr("nameOfEFType")) s.name = *a;
     } else if (s.tag == "EFBSource") {
@@ -223,7 +227,8 @@ bool Project::load(const std::string& bytes, Project& p, Document& vars, std::st
         if (!unzipAll(bytes, p.zip, err)) return false;
         for (size_t i = 0; i < p.zip.size(); ++i) {
             const std::string& d = p.zip[i].data;
-            if (d.substr(0, 4096).find("<FEFExchangeFile") != std::string::npos) { p.zipMain = (int)i; break; }
+            std::string h = d.substr(0, 4096);
+            if (h.find("<FEFExchangeFile") != std::string::npos || h.find("<ZEFExchangeFile") != std::string::npos) { p.zipMain = (int)i; break; }
         }
         if (p.zipMain < 0) { err = "aucun fichier projet (FEFExchangeFile) dans l'archive"; return false; }
         p.zipped = true;
@@ -234,7 +239,7 @@ bool Project::load(const std::string& bytes, Project& p, Document& vars, std::st
     XNode root;
     XmlError xe;
     if (!parseXml(text, root, xe)) { err = "XML invalide ligne " + std::to_string(xe.line) + " : " + xe.message; return false; }
-    if (root.name != "FEFExchangeFile") { err = "ce n'est pas un projet Control Expert exporté (racine <" + root.name + ">, attendu <FEFExchangeFile>)"; return false; }
+    if (root.name != "FEFExchangeFile" && root.name != "ZEFExchangeFile") { err = "ce n'est pas un projet Control Expert exporté (racine <" + root.name + ">, attendu <FEFExchangeFile> ou <ZEFExchangeFile>)"; return false; }
     p.eol = text.find("\r\n") != std::string::npos ? "\r\n" : "\n";
     if (auto* fh = root.child("fileHeader")) if (auto* a = fh->attr("product")) p.product = *a;
     size_t prev = text.find('>', root.start) + 1;
@@ -242,6 +247,39 @@ bool Project::load(const std::string& bytes, Project& p, Document& vars, std::st
     size_t dbLead = std::string::npos, dbEnd = 0;
     for (auto& k : root.kids) {
         if (k.isText) continue;
+        static const std::string closeUnit = "</programUnit>";
+        if (k.name == "programUnit" && k.end - k.start > closeUnit.size() && text.compare(k.end - closeUnit.size(), closeUnit.size(), closeUnit) == 0) {
+            // unité de programmation : en-tête, enfants, fin
+            Segment h;
+            h.tag = "programUnit";
+            h.lead = text.substr(prev, k.start - prev);
+            size_t openEnd = text.find('>', k.start) + 1;
+            h.raw = text.substr(k.start, openEnd - k.start);
+            if (auto* a = k.attr("name")) h.name = *a;
+            h.unit = h.name;
+            p.segs.push_back(h);
+            size_t pin = openEnd;
+            for (auto& c : k.kids) {
+                if (c.isText) continue;
+                Segment s;
+                s.tag = c.name;
+                s.lead = text.substr(pin, c.start - pin);
+                s.raw = text.substr(c.start, c.end - c.start);
+                parseSegment(s);
+                s.unit = h.name;
+                p.segs.push_back(std::move(s));
+                pin = c.end;
+            }
+            Segment e;
+            e.tag = "programUnitEnd";
+            size_t cs = k.end - closeUnit.size();
+            e.lead = text.substr(pin, cs - pin);
+            e.raw = closeUnit;
+            e.unit = h.name;
+            p.segs.push_back(e);
+            prev = k.end;
+            continue;
+        }
         Segment s;
         s.tag = k.name;
         s.lead = text.substr(prev, k.start - prev);
@@ -260,8 +298,33 @@ bool Project::load(const std::string& bytes, Project& p, Document& vars, std::st
     p.dbTail = text.substr(sufStart, dbEnd - sufStart);
     // CPU
     for (auto& m : p.modules()) if (m.family.find("Micro") != std::string::npos || m.family.find("Quantum") != std::string::npos || m.family.find("M580") != std::string::npos) { p.cpu = m.partNumber + " " + m.version; break; }
+    p.readUnitDescs();
     p.syncTypes(vars);
     return true;
+}
+
+void Project::readUnitDescs() {
+    int lc = -1;
+    for (size_t i = 0; i < segs.size(); ++i) if (segs[i].tag == "logicConf") lc = (int)i;
+    if (lc < 0) return;
+    XNode root;
+    XmlError e;
+    if (!parseXml(segs[lc].raw, root, e)) return;
+    std::function<void(const XNode&)> walk = [&](const XNode& n) {
+        for (auto& k : n.kids) {
+            if (k.isText) continue;
+            if (k.name != "taskDesc") { walk(k); continue; }
+            std::string task = k.attr("task") ? *k.attr("task") : "";
+            for (auto& d : k.kids) {
+                if (d.isText || d.name != "programUnitDesc" || !d.attr("name")) continue;
+                int h = unitHeader(*d.attr("name"));
+                if (h < 0) continue;
+                segs[h].task = task;
+                if (auto* o = d.attr("SectionOrder")) segs[h].order = std::atoi(o->c_str());
+            }
+        }
+    };
+    walk(root);
 }
 
 std::string Project::saveXef(const Document& vars) const {
@@ -308,11 +371,66 @@ std::vector<int> Project::sections() const {
     auto ts = tasks();
     std::vector<int> v;
     for (size_t i = 0; i < segs.size(); ++i) if (segs[i].isSection()) v.push_back((int)i);
+    // clé : (tâche, ordre de l'élément de premier niveau, ordre dans l'unité)
+    auto key = [&](int i) {
+        const Segment& s = segs[i];
+        int h = s.unit.empty() ? -1 : unitHeader(s.unit);
+        const Segment& top = h >= 0 ? segs[h] : s;
+        long t = std::find(ts.begin(), ts.end(), top.task) - ts.begin();
+        return std::make_tuple(t, top.order, h >= 0 ? s.order : -1);
+    };
+    std::stable_sort(v.begin(), v.end(), [&](int a, int b) { return key(a) < key(b); });
+    return v;
+}
+
+std::string Project::taskOf(const Segment& s) const {
+    if (s.unit.empty() || s.isUnit()) return s.task;
+    int h = unitHeader(s.unit);
+    return h >= 0 ? segs[h].task : std::string();
+}
+
+int Project::unitHeader(const std::string& unit) const {
+    for (size_t i = 0; i < segs.size(); ++i) if (segs[i].isUnit() && iequals(segs[i].name, unit)) return (int)i;
+    return -1;
+}
+
+int Project::unitEnd(int header) const {
+    for (size_t i = header + 1; i < segs.size(); ++i) if (segs[i].isUnitEnd()) return (int)i;
+    return (int)segs.size() - 1;
+}
+
+std::vector<int> Project::unitChildren(int header) const {
+    std::vector<int> v;
+    if (header < 0) return v;
+    int e = unitEnd(header);
+    for (int i = header + 1; i < e; ++i) v.push_back(i);
+    return v;
+}
+
+std::vector<int> Project::unitSections(const std::string& unit) const {
+    std::vector<int> v;
+    for (size_t i = 0; i < segs.size(); ++i) if (segs[i].isSection() && !unit.empty() && iequals(segs[i].unit, unit)) v.push_back((int)i);
+    std::stable_sort(v.begin(), v.end(), [&](int a, int b) { return segs[a].order < segs[b].order; });
+    return v;
+}
+
+std::vector<int> Project::topItems(const std::string& task) const {
+    std::vector<int> v;
+    for (size_t i = 0; i < segs.size(); ++i) {
+        const Segment& s = segs[i];
+        if (((s.isSection() && s.unit.empty()) || s.isUnit()) && s.task == task) v.push_back((int)i);
+    }
+    std::stable_sort(v.begin(), v.end(), [&](int a, int b) { return segs[a].order < segs[b].order; });
+    return v;
+}
+
+std::vector<int> Project::units() const {
+    auto ts = tasks();
+    std::vector<int> v;
+    for (size_t i = 0; i < segs.size(); ++i) if (segs[i].isUnit()) v.push_back((int)i);
     std::stable_sort(v.begin(), v.end(), [&](int a, int b) {
-        auto ta = std::find(ts.begin(), ts.end(), segs[a].task) - ts.begin();
-        auto tb = std::find(ts.begin(), ts.end(), segs[b].task) - ts.begin();
-        if (ta != tb) return ta < tb;
-        return segs[a].order < segs[b].order;
+        long ta = std::find(ts.begin(), ts.end(), segs[a].task) - ts.begin(), tb = std::find(ts.begin(), ts.end(), segs[b].task) - ts.begin();
+        return ta != tb ? ta < tb : segs[a].order < segs[b].order;
     });
     return v;
 }
@@ -323,9 +441,14 @@ std::vector<int> Project::ofTag(const std::string& tag) const {
     return v;
 }
 
-int Project::find(const std::string& tag, const std::string& name) const {
-    for (size_t i = 0; i < segs.size(); ++i)
-        if ((tag.empty() || segs[i].tag == tag || (tag == "section" && segs[i].isSection())) && iequals(segs[i].name, name)) return (int)i;
+int Project::find(const std::string& tag, const std::string& name, const std::string& unit) const {
+    for (size_t i = 0; i < segs.size(); ++i) {
+        const Segment& s = segs[i];
+        if (!(tag.empty() || s.tag == tag || (tag == "section" && s.isSection()))) continue;
+        if (!iequals(s.name, name)) continue;
+        if (s.isSection() && !iequals(s.unit, unit)) continue;
+        return (int)i;
+    }
     return -1;
 }
 
@@ -420,6 +543,13 @@ void Project::regen(Segment& s) const {
             reps.push_back({a, b, eol + block + ind(2)});
         }
     }
+    // variables d'une unité de programmation
+    if (s.isVarGroup() && s.structDirty) {
+        bool pins = s.tag.find("Parameters") != std::string::npos;
+        size_t a = s.raw.find('>') + 1;
+        size_t b = s.raw.rfind("</" + s.tag + ">");
+        if (b != std::string::npos && b >= a) reps.push_back({a, b, eol + fieldsBlock(s.fields, pins, ind(3), eol) + ind(2)});
+    }
     // paramètres de DFB
     if (s.tag == "FBSource") {
         for (int g = 0; g < G_COUNT; ++g) {
@@ -452,6 +582,7 @@ void Project::regen(Segment& s) const {
     parseSegment(fresh);
     for (auto& c : fresh.code) c.crlf = c.crlf || eol == "\r\n";
     s.code = fresh.code;
+    if (!fresh.name.empty() && s.isSection()) s.name = fresh.name;
     s.fields = fresh.fields;
     for (int g = 0; g < G_COUNT; ++g) { s.params[g] = fresh.params[g]; s.groupDirty[g] = false; }
     s.structDirty = false;
@@ -474,17 +605,16 @@ std::string Project::logicXml(const Segment& lc) const {
     walk(root);
     struct Rep { size_t a, b; std::string t; };
     std::vector<Rep> reps;
-    auto secs = sections();
     for (auto* td : tds) {
         std::string task = td->attr("task") ? *td->attr("task") : "";
         std::map<std::string, std::string> oldLine;
         std::string indent;
         size_t first = std::string::npos;
         for (auto& k : td->kids) {
-            if (k.isText || k.name != "sectionDesc") continue;
+            if (k.isText || (k.name != "sectionDesc" && k.name != "programUnitDesc")) continue;
             size_t ls = lineStartOf(raw, k.start), le = lineEndOf(raw, k.end);
             if (first == std::string::npos) { first = ls; indent = raw.substr(ls, k.start - ls); }
-            if (auto* n = k.attr("name")) oldLine[toUpper(*n)] = raw.substr(k.start, k.end - k.start);
+            if (auto* n = k.attr("name")) oldLine[(k.name == "sectionDesc" ? "S:" : "U:") + toUpper(*n)] = raw.substr(k.start, k.end - k.start);
             reps.push_back({ls, le, ""});
         }
         size_t closeTag = td->end - std::strlen("</taskDesc>");
@@ -498,19 +628,21 @@ std::string Project::logicXml(const Segment& lc) const {
             indent = raw.substr(tls, td->start - tls) + "\t";
         }
         std::string block;
-        for (int i : secs) {
+        for (int i : topItems(task)) {
             const Segment& s = segs[i];
-            if (s.task != task || s.secType != "section") continue;
-            auto it = oldLine.find(toUpper(s.name));
+            if (s.isSection() && s.secType != "section") continue;
+            const char* tg = s.isUnit() ? "programUnitDesc" : "sectionDesc";
+            auto it = oldLine.find((s.isUnit() ? "U:" : "S:") + toUpper(s.name));
             std::string line;
             if (it != oldLine.end()) {
                 line = it->second;
-                setTagAttr(line, "sectionDesc", "SectionOrder", std::to_string(s.order));
+                setTagAttr(line, tg, "SectionOrder", std::to_string(s.order));
             } else {
-                line = "<sectionDesc name=\"" + xmlEscapeAttr(s.name) + "\" SectionOrder=\"" + std::to_string(s.order) + "\"></sectionDesc>";
+                line = std::string("<") + tg + " name=\"" + xmlEscapeAttr(s.name) + "\" SectionOrder=\"" + std::to_string(s.order) + "\"></" + tg + ">";
             }
             block += indent + line + eol;
         }
+        if (block.empty() && first == std::string::npos) continue;   // tâche vide, restée vide
         if (sameLine) {
             size_t tls = lineStartOf(raw, td->start);
             block = eol + block + raw.substr(tls, td->start - tls);
@@ -522,41 +654,108 @@ std::string Project::logicXml(const Segment& lc) const {
     return raw;
 }
 
+static int lastIndexOf(const std::vector<Segment>& segs, std::function<bool(const Segment&)> pred) {
+    int r = -1;
+    for (size_t i = 0; i < segs.size(); ++i) if (pred(segs[i])) r = (int)i;
+    return r;
+}
+
+bool Project::inBox(const Segment& x, const std::string& task, const std::string& unit) const {
+    if (!unit.empty()) return x.isSection() && iequals(x.unit, unit);
+    return ((x.isSection() && x.unit.empty()) || x.isUnit()) && x.task == task;
+}
+
+int Project::blockEndPos() const {
+    int r = lastIndexOf(segs, [](const Segment& x) { return (x.isSection() && x.unit.empty()) || x.isUnitEnd(); });
+    if (r < 0) r = lastIndexOf(segs, [](const Segment& x) { return x.tag == "logicConf"; });
+    return r + 1;
+}
+
 void Project::renumber() {
     auto ts = tasks();
+    // l'ordre écrit dans <identProgram> est contrôlé même quand s.order est déjà juste
+    // (un échange d'ordre par moveSection ne touche que s.order)
+    auto setOrder = [&](Segment& s, int n) {
+        s.order = n;
+        if (!s.isSection()) return;
+        std::string r = s.raw;
+        setTagAttr(r, "identProgram", "SectionOrder", std::to_string(n));
+        if (r != s.raw) { s.raw = std::move(r); s.dirty = true; }
+    };
     for (auto& t : ts) {
         std::vector<Segment*> v;
-        for (auto& s : segs) if (s.isSection() && s.task == t && s.secType == "section") v.push_back(&s);
+        for (auto& s : segs) if (inBox(s, t, "") && (s.isUnit() || s.secType == "section")) v.push_back(&s);
         std::stable_sort(v.begin(), v.end(), [](const Segment* a, const Segment* b) { return a->order < b->order; });
         int n = 0;
-        for (auto* s : v) {
-            ++n;
-            if (s->order != n) { s->order = n; setTagAttr(s->raw, "identProgram", "SectionOrder", std::to_string(n)); s->dirty = true; }
+        for (auto* s : v) setOrder(*s, ++n);
+    }
+    for (auto& h : segs) {
+        if (!h.isUnit()) continue;
+        std::vector<Segment*> v;
+        for (auto& s : segs) if (inBox(s, "", h.name)) v.push_back(&s);
+        std::stable_sort(v.begin(), v.end(), [](const Segment* a, const Segment* b) { return a->order < b->order; });
+        int n = 0;
+        for (auto* s : v) setOrder(*s, ++n);
+    }
+    // ordre physique = ordre d'exécution. Les blocs (section hors unité, ou unité entière) prennent
+    // la place des blocs d'origine ; à l'intérieur d'une unité, les sections prennent la place des
+    // sections. Le blanc qui précède reste à sa place.
+    auto sortSlots = [&](std::vector<size_t> slots, auto less) {
+        std::vector<Segment> v;
+        for (size_t i : slots) v.push_back(segs[i]);
+        std::stable_sort(v.begin(), v.end(), less);
+        for (size_t k = 0; k < slots.size(); ++k) {
+            std::string lead = segs[slots[k]].lead;
+            segs[slots[k]] = v[k];
+            segs[slots[k]].lead = lead;
         }
+    };
+    for (size_t i = 0; i < segs.size(); ++i) {
+        if (!segs[i].isUnit()) continue;
+        std::vector<size_t> slots;
+        int e = unitEnd((int)i);
+        for (int j = (int)i + 1; j < e; ++j) if (segs[j].isSection()) slots.push_back(j);
+        sortSlots(slots, [](const Segment& a, const Segment& b) { return a.order < b.order; });
     }
-    // ordre physique des sections = ordre d'exécution
-    std::vector<size_t> slots;
-    std::vector<Segment> secs;
-    for (size_t i = 0; i < segs.size(); ++i) if (segs[i].isSection()) { slots.push_back(i); secs.push_back(segs[i]); }
-    std::stable_sort(secs.begin(), secs.end(), [&](const Segment& a, const Segment& b) {
-        auto ta = std::find(ts.begin(), ts.end(), a.task) - ts.begin();
-        auto tb = std::find(ts.begin(), ts.end(), b.task) - ts.begin();
-        if (ta != tb) return ta < tb;
-        return a.order < b.order;
+    struct Blk { size_t a, b; };
+    std::vector<Blk> blks;
+    for (size_t i = 0; i < segs.size(); ++i) {
+        if (segs[i].isSection() && segs[i].unit.empty()) blks.push_back({i, i + 1});
+        else if (segs[i].isUnit()) { size_t e = unitEnd((int)i); blks.push_back({i, e + 1}); i = e; }
+    }
+    std::vector<Blk> sorted = blks;
+    std::stable_sort(sorted.begin(), sorted.end(), [&](const Blk& x, const Blk& y) {
+        const Segment& a = segs[x.a];
+        const Segment& b = segs[y.a];
+        long ta = std::find(ts.begin(), ts.end(), a.task) - ts.begin(), tb = std::find(ts.begin(), ts.end(), b.task) - ts.begin();
+        return ta != tb ? ta < tb : a.order < b.order;
     });
-    for (size_t k = 0; k < slots.size(); ++k) {
-        std::string lead = segs[slots[k]].lead;
-        segs[slots[k]] = secs[k];
-        segs[slots[k]].lead = lead;
+    std::vector<Segment> out;
+    out.reserve(segs.size());
+    size_t k = 0;
+    for (size_t i = 0; i < segs.size();) {
+        if (k < blks.size() && i == blks[k].a) {
+            const Blk& src = sorted[k];
+            for (size_t j = src.a; j < src.b; ++j) {
+                out.push_back(segs[j]);
+                if (j == src.a) out.back().lead = segs[i].lead;
+            }
+            i = blks[k].b;
+            ++k;
+        } else out.push_back(segs[i++]);
     }
+    segs = std::move(out);
     logicDirty = true;
 }
 
 // ------------------------------------------------------------------ sections
 
-bool Project::nameTaken(const std::string& name) const {
+bool Project::nameTaken(const std::string& name, const std::string& unit) const {
     for (auto& s : segs) {
-        if (iequals(s.name, name) && !s.name.empty()) return true;
+        if (!s.name.empty() && iequals(s.name, name)) {
+            if (!s.isSection()) return true;                  // types, unités : nom global
+            if (iequals(s.unit, unit)) return true;           // section : unique dans son unité (ou hors unité)
+        }
         if (s.tag == "SFCProgram") {
             for (auto& c : s.code) if (iequals(c.name, name)) return true;
             if (s.raw.find("stepName=\"" + name + "\"") != std::string::npos) return true;
@@ -565,26 +764,23 @@ bool Project::nameTaken(const std::string& name) const {
     return false;
 }
 
-static int lastIndexOf(const std::vector<Segment>& segs, std::function<bool(const Segment&)> pred) {
-    int r = -1;
-    for (size_t i = 0; i < segs.size(); ++i) if (pred(segs[i])) r = (int)i;
-    return r;
-}
-
-int Project::addSection(const std::string& name, Lang lang, const std::string& task, int afterSeg) {
+int Project::addSection(const std::string& name, Lang lang, const std::string& task0, int afterSeg, const std::string& unit) {
     Segment s;
+    s.unit = unit;
+    const std::string task = unit.empty() ? task0 : std::string();
+    const int d = depth(s);
     s.tag = "program";
-    s.lead = eol + ind(1);
+    s.lead = eol + ind(d);
     s.name = name;
     s.task = task;
     s.secType = "section";
     s.lang = lang;
-    std::string id = ind(2) + "<identProgram name=\"" + xmlEscapeAttr(name) + "\" type=\"section\" task=\"" + xmlEscapeAttr(task) + "\" SectionOrder=\"1\"></identProgram>" + eol;
+    std::string id = ind(d + 1) + "<identProgram name=\"" + xmlEscapeAttr(name) + "\" type=\"section\"" + (unit.empty() ? " task=\"" + xmlEscapeAttr(task) + "\"" : std::string()) + " SectionOrder=\"1\"></identProgram>" + eol;
     if (lang == Lang::SFC) {
         s.tag = "SFCProgram";
-        std::string st = uniqueName(name + "_INIT"), tr = uniqueName(st + "_T");
-        s.raw = "<SFCProgram areaNum=\"0\" operatorCtrl=\"0\">" + eol + id + ind(2) + "<chartSource name=\"Chart\">" + eol + ind(3) + "<networkSFC>" + eol +
-                ind(3) + "</networkSFC>" + eol + ind(2) + "</chartSource>" + eol + ind(1) + "</SFCProgram>";
+        std::string st = uniqueName(name + "_INIT", unit), tr = uniqueName(st + "_T", unit);
+        s.raw = "<SFCProgram areaNum=\"0\" operatorCtrl=\"0\">" + eol + id + ind(d + 1) + "<chartSource name=\"Chart\">" + eol + ind(d + 2) + "<networkSFC>" + eol +
+                ind(d + 2) + "</networkSFC>" + eol + ind(d + 1) + "</chartSource>" + eol + ind(d) + "</SFCProgram>";
         SfcChart c;
         SfcStep a;
         a.name = st;
@@ -594,22 +790,23 @@ int Project::addSection(const std::string& name, Lang lang, const std::string& t
         t.name = tr;
         c.trans.push_back(t);
         c.jump = st;
-        std::string net = sfcNetworkXml(c, eol, 3);
-        size_t p0 = s.raw.find(ind(3) + "<networkSFC>"), p1 = s.raw.find("</networkSFC>") + std::strlen("</networkSFC>");
+        std::string net = sfcNetworkXml(c, eol, d + 2);
+        size_t p0 = s.raw.find(ind(d + 2) + "<networkSFC>"), p1 = s.raw.find("</networkSFC>") + std::strlen("</networkSFC>");
         s.raw.replace(p0, p1 - p0, net);
-        size_t cl = s.raw.rfind(ind(1) + "</SFCProgram>");
-        s.raw.insert(cl, ind(2) + "<transitionSource name=\"" + tr + "\">" + eol + ind(3) + "<STSource>" +
-                             escST(toEol("(* Condition pour quitter l'étape " + st + " *)\nFALSE\n", eol)) + "</STSource>" + eol + ind(2) +
+        size_t cl = s.raw.rfind(ind(d) + "</SFCProgram>");
+        s.raw.insert(cl, ind(d + 1) + "<transitionSource name=\"" + tr + "\">" + eol + ind(d + 2) + "<STSource>" +
+                             escST(toEol("(* Condition pour quitter l'étape " + st + " *)\nFALSE\n", eol)) + "</STSource>" + eol + ind(d + 1) +
                              "</transitionSource>" + eol);
         parseSegment(s);
         s.name = name;
         s.task = task;
+        s.unit = unit;
     } else if (lang == Lang::LD) {
-        s.raw = "<program>" + eol + id + ind(2) + "<LDSource nbColumns=\"11\">" + eol + ind(3) + "<networkLD>" + eol + ind(4) + "<typeLine>" + eol + ind(5) +
-                "<emptyLine nbRows=\"1\"></emptyLine>" + eol + ind(4) + "</typeLine>" + eol + ind(3) + "</networkLD>" + eol + ind(2) + "</LDSource>" + eol + ind(1) + "</program>";
+        s.raw = "<program>" + eol + id + ind(d + 1) + "<LDSource nbColumns=\"11\">" + eol + ind(d + 2) + "<networkLD>" + eol + ind(d + 3) + "<typeLine>" + eol + ind(d + 4) +
+                "<emptyLine nbRows=\"1\"></emptyLine>" + eol + ind(d + 3) + "</typeLine>" + eol + ind(d + 2) + "</networkLD>" + eol + ind(d + 1) + "</LDSource>" + eol + ind(d) + "</program>";
     } else {
         s.lang = Lang::ST;
-        s.raw = "<program>" + eol + id + ind(2) + "<STSource>(* " + name + " *)" + eol + "</STSource>" + eol + ind(1) + "</program>";
+        s.raw = "<program>" + eol + id + ind(d + 1) + "<STSource>(* " + name + " *)" + eol + "</STSource>" + eol + ind(d) + "</program>";
         CodeBlock b;
         b.name = name;
         b.text = "(* " + name + " *)\n";
@@ -617,48 +814,52 @@ int Project::addSection(const std::string& name, Lang lang, const std::string& t
         s.code.push_back(b);
     }
     s.dirty = true;
-    // ordre : juste après afterSeg (ou à la fin de la tâche)
-    double ord = 1e9;
-    if (afterSeg >= 0 && afterSeg < (int)segs.size() && segs[afterSeg].isSection() && segs[afterSeg].task == task) ord = segs[afterSeg].order + 0.5;
-    int pos = lastIndexOf(segs, [](const Segment& x) { return x.isSection(); });
-    if (pos < 0) pos = lastIndexOf(segs, [](const Segment& x) { return x.tag == "logicConf"; });
-    segs.insert(segs.begin() + (pos + 1), s);
-    // ordre provisoire : on décale les suivants
-    for (auto& x : segs) if (x.isSection() && x.task == task && &x != &segs[pos + 1]) x.order *= 2;
-    segs[pos + 1].order = ord >= 1e9 ? 1000000 : (int)(ord * 2);
+    // ordre : juste après afterSeg (même tâche / même unité), sinon à la fin
+    long ord = 1000000;
+    if (afterSeg >= 0 && afterSeg < (int)segs.size() && inBox(segs[afterSeg], task, unit)) ord = segs[afterSeg].order * 2L + 1;
+    for (auto& x : segs) if (inBox(x, task, unit)) x.order *= 2;
+    s.order = (int)ord;
+    int pos;
+    if (!unit.empty()) {
+        int h = unitHeader(unit);
+        pos = h < 0 ? (int)segs.size() : unitEnd(h);
+    } else pos = blockEndPos();
+    segs.insert(segs.begin() + pos, s);
     renumber();
-    return find("section", name);
+    return find("section", name, unit);
 }
 
 int Project::duplicateSection(int seg, const std::string& newName, std::string& err) {
     const Segment& o = segs[seg];
     if (o.lang == Lang::SFC) { err = "un SFC ne peut pas être dupliqué tel quel : ses étapes, actions et transitions ont des noms uniques dans tout le projet"; return -1; }
     if (!validIdent(newName)) { err = "nom invalide : lettres, chiffres et _ ; 32 caractères au plus ; pas de chiffre au début"; return -1; }
-    if (nameTaken(newName)) { err = "le nom " + newName + " est déjà utilisé"; return -1; }
+    if (nameTaken(newName, o.unit)) { err = "le nom " + newName + " est déjà utilisé"; return -1; }
     Segment s = o;
     s.name = newName;
     setTagAttr(s.raw, "identProgram", "name", newName);
     for (auto& c : s.code) c.name = newName;
     s.order = o.order;
     s.dirty = true;
-    std::string task = o.task;
+    std::string task = o.task, unit = o.unit;
     int ord = o.order;
-    for (auto& x : segs) if (x.isSection() && x.task == task) x.order *= 2;
+    for (auto& x : segs) if (inBox(x, task, unit)) x.order *= 2;
     s.order = ord * 2 + 1;
     segs.insert(segs.begin() + seg + 1, s);
     renumber();
-    return find("section", newName);
+    return find("section", newName, unit);
 }
 
 void Project::deleteSegment(int seg) {
-    bool sec = segs[seg].isSection();
-    segs.erase(segs.begin() + seg);
+    bool sec = segs[seg].isSection() || segs[seg].isUnit();
+    int last = segs[seg].isUnit() ? unitEnd(seg) : seg;
+    segs.erase(segs.begin() + seg, segs.begin() + last + 1);
     if (sec) renumber();
 }
 
 bool Project::renameSection(int seg, const std::string& newName, std::string& err) {
     if (!validIdent(newName)) { err = "nom invalide : lettres, chiffres et _ ; 32 caractères au plus ; pas de chiffre au début"; return false; }
-    if (!iequals(newName, segs[seg].name) && nameTaken(newName)) { err = "le nom " + newName + " est déjà utilisé"; return false; }
+    if (segs[seg].isUnit()) return renameUnit(seg, newName, err);
+    if (!iequals(newName, segs[seg].name) && nameTaken(newName, segs[seg].unit)) { err = "le nom " + newName + " est déjà utilisé"; return false; }
     Segment& s = segs[seg];
     s.name = newName;
     setTagAttr(s.raw, "identProgram", "name", newName);
@@ -669,13 +870,83 @@ bool Project::renameSection(int seg, const std::string& newName, std::string& er
 }
 
 void Project::moveSection(int seg, int delta) {
-    auto v = sections();
+    const Segment& s = segs[seg];
+    if (!s.isSection() && !s.isUnit()) return;
+    std::string unit = s.isUnit() ? std::string() : s.unit;
+    auto v = unit.empty() ? topItems(s.task) : unitSections(unit);
     auto it = std::find(v.begin(), v.end(), seg);
     if (it == v.end()) return;
     int k = (int)(it - v.begin()), j = k + delta;
-    if (j < 0 || j >= (int)v.size() || segs[v[j]].task != segs[seg].task) return;
+    if (j < 0 || j >= (int)v.size()) return;
     std::swap(segs[v[k]].order, segs[v[j]].order);
     renumber();
+}
+
+int Project::addUnit(const std::string& name, const std::string& task, int afterSeg) {
+    long ord = 1000000;
+    if (afterSeg >= 0 && afterSeg < (int)segs.size()) {
+        int a = afterSeg;
+        if (!segs[a].unit.empty() && !segs[a].isUnit()) a = unitHeader(segs[a].unit);
+        if (a >= 0 && inBox(segs[a], task, "")) ord = segs[a].order * 2L + 1;
+    }
+    for (auto& x : segs) if (inBox(x, task, "")) x.order *= 2;
+    Segment h;
+    h.tag = "programUnit";
+    h.lead = eol + ind(1);
+    h.raw = "<programUnit name=\"" + xmlEscapeAttr(name) + "\">";
+    h.name = h.unit = name;
+    h.task = task;
+    h.order = (int)ord;
+    h.dirty = true;
+    Segment e;
+    e.tag = "programUnitEnd";
+    e.lead = eol + ind(1);
+    e.raw = "</programUnit>";
+    e.unit = name;
+    int pos = blockEndPos();
+    segs.insert(segs.begin() + pos, e);
+    segs.insert(segs.begin() + pos, h);
+    addSection("Principal", Lang::ST, task, -1, name);
+    return unitHeader(name);
+}
+
+bool Project::renameUnit(int header, const std::string& newName, std::string& err) {
+    if (!validIdent(newName)) { err = "nom invalide : lettres, chiffres et _ ; 32 caractères au plus ; pas de chiffre au début"; return false; }
+    Segment& h = segs[header];
+    if (!iequals(newName, h.name) && nameTaken(newName)) { err = "le nom " + newName + " est déjà utilisé"; return false; }
+    std::string old = h.name;
+    int e = unitEnd(header);
+    for (int i = header; i <= e; ++i) segs[i].unit = newName;
+    h.name = newName;
+    setTagAttr(h.raw, "programUnit", "name", newName);
+    h.dirty = true;
+    logicDirty = true;
+    return true;
+}
+
+int Project::unitVars(const std::string& unit, const std::string& tag, bool create) {
+    int h = unitHeader(unit);
+    if (h < 0) return -1;
+    for (int i : unitChildren(h)) if (segs[i].tag == tag) return i;
+    if (!create) return -1;
+    // ordre de Control Expert : paramètres, publiques, privées, sections
+    static const char* order[] = {"inputParameters", "inOutParameters", "outputParameters", "publicLocalVariables", "privateLocalVariables"};
+    int rank = 0;
+    for (int r = 0; r < 5; ++r) if (tag == order[r]) rank = r;
+    int pos = h + 1;
+    for (int i : unitChildren(h)) {
+        int ri = -1;
+        for (int r = 0; r < 5; ++r) if (segs[i].tag == order[r]) ri = r;
+        if (ri >= 0 && ri < rank) pos = i + 1;
+    }
+    Segment s;
+    s.tag = tag;
+    s.unit = segs[h].name;
+    s.lead = eol + ind(2);
+    s.raw = "<" + tag + ">" + eol + ind(2) + "</" + tag + ">";
+    s.dirty = true;
+    segs.insert(segs.begin() + pos, s);
+    return pos;
 }
 
 void Project::setCode(int seg, int block, const std::string& text) {
@@ -686,13 +957,13 @@ void Project::setCode(int seg, int block, const std::string& text) {
     regen(s);
 }
 
-std::string Project::uniqueName(const std::string& base) const {
+std::string Project::uniqueName(const std::string& base, const std::string& unit) const {
     std::string b = base.substr(0, 32);
-    if (!nameTaken(b)) return b;
+    if (!nameTaken(b, unit)) return b;
     for (int n = 2;; ++n) {
         std::string suf = "_" + std::to_string(n);
         std::string c = b.substr(0, 32 - suf.size()) + suf;
-        if (!nameTaken(c)) return c;
+        if (!nameTaken(c, unit)) return c;
     }
 }
 
@@ -726,8 +997,9 @@ bool Project::setSfc(int seg, const SfcChart& c, std::string& err) {
         return nullptr;
     };
     auto block = [&](const std::string& tag, const std::string& n, const std::string& text) {
-        return ind(2) + "<" + tag + " name=\"" + xmlEscapeAttr(n) + "\">" + eol + ind(3) + "<STSource>" + escST(toEol(text, eol)) + "</STSource>" + eol +
-               ind(2) + "</" + tag + ">" + eol;
+        const int d = depth(s);
+        return ind(d + 1) + "<" + tag + " name=\"" + xmlEscapeAttr(n) + "\">" + eol + ind(d + 2) + "<STSource>" + escST(toEol(text, eol)) + "</STSource>" + eol +
+               ind(d + 1) + "</" + tag + ">" + eol;
     };
     std::vector<std::string> acts, trs;
     for (auto& st : c.steps) for (auto& a : st.actions) if (std::find(acts.begin(), acts.end(), a.name) == acts.end()) acts.push_back(a.name);
@@ -784,11 +1056,185 @@ bool Project::setLd(int seg, const LdGrid& g) {
         size_t close = s.raw.rfind("</LDSource>");
         if (close == std::string::npos) return false;
         size_t ls = lineStartOf(s.raw, close);
-        ne = ldNetworkXml(g, eol, 3) + eol;
+        ne = ldNetworkXml(g, eol, depth(s) + 2) + eol;
         s.raw.insert(ls, ne);
     } else return false;
     s.dirty = true;
     return true;
+}
+
+
+// ------------------------------------------------------------------ substitution
+
+static bool idc(char c) { return std::isalnum((unsigned char)c) || c == '_'; }
+
+static std::string substImpl(const std::string& t, const Subst& sb, bool xmlText) {
+    std::vector<size_t> ord;
+    for (size_t k = 0; k < sb.from.size() && k < sb.to.size(); ++k) if (!sb.from[k].empty()) ord.push_back(k);
+    std::stable_sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return sb.from[a].size() > sb.from[b].size(); });
+    if (ord.empty()) return t;
+    std::string o;
+    o.reserve(t.size());
+    for (size_t i = 0; i < t.size();) {
+        if (xmlText && t[i] == '&') {           // entité : recopiée telle quelle
+            size_t e = t.find(';', i);
+            if (e != std::string::npos && e - i < 10) { o.append(t, i, e + 1 - i); i = e + 1; continue; }
+        }
+        bool done = false;
+        for (size_t k : ord) {
+            const std::string& f = sb.from[k];
+            if (i + f.size() > t.size()) continue;
+            bool eq = true;
+            for (size_t j = 0; j < f.size() && eq; ++j) eq = std::toupper((unsigned char)t[i + j]) == std::toupper((unsigned char)f[j]);
+            if (!eq) continue;
+            if (sb.wholeWord && ((i > 0 && idc(t[i - 1])) || (i + f.size() < t.size() && idc(t[i + f.size()])))) continue;
+            o += sb.to[k];
+            i += f.size();
+            done = true;
+            break;
+        }
+        if (!done) o += t[i++];
+    }
+    return o;
+}
+
+std::string substText(const std::string& t, const Subst& s) { return substImpl(t, s, false); }
+
+std::string substXml(const std::string& x, const Subst& sb) {
+    std::string o;
+    o.reserve(x.size());
+    size_t i = 0;
+    while (i < x.size()) {
+        if (x[i] != '<') {
+            size_t e = x.find('<', i);
+            if (e == std::string::npos) e = x.size();
+            o += substImpl(x.substr(i, e - i), sb, true);
+            i = e;
+            continue;
+        }
+        size_t e = i;
+        char q = 0;
+        for (; e < x.size(); ++e) {
+            char c = x[e];
+            if (q) { if (c == q) q = 0; }
+            else if (c == '"' || c == '\'') q = c;
+            else if (c == '>') break;
+        }
+        // dans la balise : seules les valeurs d'attributs changent
+        for (size_t j = i; j <= e && j < x.size();) {
+            char c = x[j];
+            if (c == '"' || c == '\'') {
+                size_t z = x.find(c, j + 1);
+                if (z == std::string::npos || z > e) z = e;
+                o += c;
+                o += substImpl(x.substr(j + 1, z - j - 1), sb, true);
+                if (z < x.size()) o += x[z];
+                j = z + 1;
+                continue;
+            }
+            o += c;
+            ++j;
+        }
+        i = e + 1;
+    }
+    return o;
+}
+
+std::string seriesNext(const std::string& v, int step) {
+    if (v.empty()) return v;
+    size_t n = v.size();
+    // lettre finale seule après un chiffre ou « _ » : E64A → E64B
+    if (std::isalpha((unsigned char)v[n - 1]) && n >= 2 && (std::isdigit((unsigned char)v[n - 2]) || v[n - 2] == '_')) {
+        char base = std::isupper((unsigned char)v[n - 1]) ? 'A' : 'a';
+        int k = v[n - 1] - base + step;
+        if (k >= 0 && k < 26) return v.substr(0, n - 1) + (char)(base + k);
+    }
+    size_t e = v.find_last_of("0123456789");
+    if (e == std::string::npos) return v;
+    size_t b = e;
+    while (b > 0 && std::isdigit((unsigned char)v[b - 1])) --b;
+    std::string num = v.substr(b, e + 1 - b);
+    long long x = std::atoll(num.c_str()) + step;
+    if (x < 0) x = 0;
+    std::string r = std::to_string(x);
+    if (r.size() < num.size()) r = std::string(num.size() - r.size(), '0') + r;
+    return v.substr(0, b) + r + v.substr(e + 1);
+}
+
+std::vector<std::string> proposeFragments(const std::string& text, size_t max) {
+    // morceaux d'identifiants (séparés par _ ou .) qui contiennent un chiffre : MESD6, E64A, ANT01…
+    std::map<std::string, int> cnt;
+    std::map<std::string, std::string> spelled;
+    size_t i = 0;
+    bool inComment = false;
+    while (i < text.size()) {
+        if (!inComment && text.compare(i, 2, "(*") == 0) { inComment = true; i += 2; continue; }
+        if (inComment) { if (text.compare(i, 2, "*)") == 0) { inComment = false; i += 2; } else ++i; continue; }
+        if (!std::isalpha((unsigned char)text[i])) {
+            if (std::isdigit((unsigned char)text[i])) while (i < text.size() && idc(text[i])) ++i;   // nombre
+            else ++i;
+            continue;
+        }
+        size_t s0 = i;
+        while (i < text.size() && idc(text[i])) ++i;
+        std::string id = text.substr(s0, i - s0);
+        size_t a = 0;
+        while (a <= id.size()) {
+            size_t b = id.find('_', a);
+            if (b == std::string::npos) b = id.size();
+            std::string part = id.substr(a, b - a);
+            bool dig = part.find_first_of("0123456789") != std::string::npos, alpha = part.find_first_not_of("0123456789") != std::string::npos;
+            if (part.size() >= 2 && dig && alpha) { cnt[toUpper(part)]++; spelled.emplace(toUpper(part), part); }
+            a = b + 1;
+        }
+    }
+    std::vector<std::pair<std::string, int>> v(cnt.begin(), cnt.end());
+    std::stable_sort(v.begin(), v.end(), [](const auto& x, const auto& y) { return x.second > y.second; });
+    std::vector<std::string> r;
+    for (auto& [k, n] : v) { if (r.size() >= max) break; r.push_back(spelled[k]); }
+    return r;
+}
+
+int Project::copySectionSubst(int seg, const std::string& newName, const std::string& unit, const std::string& task0, int afterSeg, const Subst& sb, std::string& err) {
+    if (seg < 0 || seg >= (int)segs.size() || !segs[seg].isSection()) { err = "pas une section"; return -1; }
+    if (!validIdent(newName)) { err = "nom invalide : " + newName; return -1; }
+    if (!unit.empty() && unitHeader(unit) < 0) { err = "unité inconnue : " + unit; return -1; }
+    if (nameTaken(newName, unit)) { err = "le nom " + newName + " est déjà utilisé" + (unit.empty() ? std::string() : " dans l'unité " + unit); return -1; }
+    const std::string task = unit.empty() ? task0 : std::string();
+    Segment s;
+    s.tag = segs[seg].tag;
+    s.raw = substXml(segs[seg].raw, sb);
+    setTagAttr(s.raw, "identProgram", "name", newName);
+    if (unit.empty()) setTagAttr(s.raw, "identProgram", "task", task);
+    else {
+        static const std::regex taskAttr("(<identProgram\\b[^>]*?) task=\"[^\"]*\"");
+        s.raw = std::regex_replace(s.raw, taskAttr, "$1", std::regex_constants::format_first_only);
+    }
+    parseSegment(s);
+    s.name = newName;
+    s.unit = unit;
+    s.task = task;
+    s.lead = eol + ind(depth(s));
+    s.dirty = true;
+    for (auto& c : s.code) c.crlf = c.crlf || eol == "\r\n";
+    if (s.tag == "SFCProgram") {
+        // étapes, actions et transitions : noms uniques
+        std::set<std::string> names;
+        static const std::regex re("(?:stepName|actionSource name|transitionSource name)=\"([^\"]+)\"");
+        for (std::sregex_iterator it(s.raw.begin(), s.raw.end(), re), end; it != end; ++it) names.insert((*it)[1]);
+        for (auto& n : names)
+            if (nameTaken(n, unit)) { err = "le Grafcet copié réutilise le nom " + n + " (étape, action ou transition) : ajoutez une substitution qui le change"; return -1; }
+    }
+    long ord = 1000000;
+    if (afterSeg >= 0 && afterSeg < (int)segs.size() && inBox(segs[afterSeg], task, unit)) ord = segs[afterSeg].order * 2L + 1;
+    for (auto& x : segs) if (inBox(x, task, unit)) x.order *= 2;
+    s.order = (int)ord;
+    int pos;
+    if (!unit.empty()) pos = unitEnd(unitHeader(unit));
+    else pos = blockEndPos();
+    segs.insert(segs.begin() + pos, s);
+    renumber();
+    return find("section", newName, unit);
 }
 
 // ------------------------------------------------------------------ DDT / DFB
@@ -869,7 +1315,7 @@ bool Project::renameType(int seg, const std::string& newName, std::string& err) 
 
 void Project::touchFields(int seg) {
     Segment& s = segs[seg];
-    if (s.tag == "DDTSource") s.structDirty = true;
+    if (s.tag == "DDTSource" || s.isVarGroup()) s.structDirty = true;
     regen(s);
 }
 
@@ -995,6 +1441,7 @@ bool Project::setRaw(int seg, const std::string& xml0, std::string& err) {
     n.lead = s.lead;
     n.raw = xml;
     parseSegment(n);
+    n.unit = s.unit;
     n.dirty = true;
     bool sec = s.isSection();
     s = n;
