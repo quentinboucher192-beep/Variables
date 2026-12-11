@@ -155,7 +155,8 @@ Deux onglets : **Variables (XSY)** et **Projet (XEF / ZEF)**. Ouvrir un `.XEF` o
   variables publiques et privées, code ST. Créer, renommer (les variables suivent), importer (`.XDD`, `.XDB`,
   `.XEF`, `.ZEF`, `.XSY`), exporter (`.XDD`, ou `.XDB` avec les DDT nécessaires).
 - **Unités de programmation** (M580) : dans l'arbre, à leur place dans l'ordre d'exécution de la tâche.
-  Variables publiques / privées éditables (commentaires et valeurs d'éléments conservés), sections propres
+  Variables publiques / privées dans la même grille que la table des variables (formules, étirer, Dupliquer × N,
+  filtres, tri, Ctrl+F / Ctrl+H ; commentaires et valeurs d'éléments conservés), sections propres
   à l'unité (un même nom de section peut exister dans plusieurs unités). Créer, renommer, monter / descendre,
   supprimer une unité ; créer, dupliquer, déplacer des sections dedans. Une section peut être dans une
   unité ou hors unité : « Déplacer vers » (clic droit) la fait entrer dans une unité ou en sortir.
@@ -168,7 +169,9 @@ Deux onglets : **Variables (XSY)** et **Projet (XEF / ZEF)**. Ouvrir un `.XEF` o
   vers de nouvelles sections (dans l'unité choisie), ajouter un bout de code à la fin de plusieurs sections,
   ou créer des sections ST. Aperçu avec les noms inconnus créés par la substitution. Choix des variables
   avec recherche ; formules dans les cases (`=CONCAT("ANT";TEXTE(N()+1;"00"))`, `N()` = numéro de la copie) ;
-  indices de tableaux recalculés (`=INDICE()+10*N()` : `WCOMM[30]` → `WCOMM[40]`, `WCOMM[50]`…).
+  paramètres `$NOM` réutilisables ; indices de tableaux : liste des indices d'origine, réglage par tableau ou par
+  indice (à la suite, pas, constante, formule `=INDICE()+10*N()`, inchangé). Insertion à la fin, au début, à une
+  ligne donnée, juste avant / après la sélection. Clic droit dans le code ST, les schémas LD et les Grafcet.
 - **Vue XML (expert)** pour tout élément ; annuler / rétablir sur toutes les opérations.
 - **Export** `.XEF` ou `.ZEF` selon l'extension ; ce qui n'est pas modifié est réécrit à l'octet près.
 

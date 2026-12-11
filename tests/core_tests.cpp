@@ -1404,6 +1404,45 @@ static void testCopyFormulas(const std::string& zef) {
     CHECK_EQ(substXml("<contact variableName=\"TAB[1]\"/><STSource>TAB[2]</STSource>", sb),
              std::string("<contact variableName=\"TAB[11]\"/><STSource>TAB[12]</STSource>"));
 
+    // liste des indices d'origine, réglages par indice, paramètres
+    {
+        std::string code = "A := G[0]; B := G[3]; C := G[ 1 ] + G[I]; D := G[3]; E := H[9];";
+        auto uses = arrayIndexUses(code, "G", {});
+        CHECK_EQ(uses.size(), (size_t)4);
+        CHECK(uses.size() == 4 && uses[0].text == "0" && uses[1].text == "1" && uses[2].text == "3" && uses[2].count == 2 && uses[3].text == "I" && !uses[3].literal);
+        IndexRule g{"G", ""};
+        g.mode = IX_NEXT;
+        indexStats(g, uses);
+        CHECK_EQ(shiftIndices(code, {g}, 1, {}, nullptr), std::string("A := G[4]; B := G[7]; C := G[ 5 ] + G[I + 4]; D := G[7]; E := H[9];"));
+        CHECK_EQ(shiftIndices(code, {g}, 2, {}, nullptr), std::string("A := G[8]; B := G[11]; C := G[ 9 ] + G[I + 8]; D := G[11]; E := H[9];"));
+        g.mode = IX_STEP;
+        g.formula = "$PAS";
+        CopyParams prm = {{"PAS", "100"}};
+        CHECK_EQ(shiftIndices("G[3] := G[J];", {g}, 2, {}, nullptr, prm), std::string("G[203] := G[J + 200];"));
+        g.per[indexKey("J")] = {IX_KEEP, ""};
+        g.per[indexKey("3")] = {IX_CONST, "=50+N()"};
+        CHECK_EQ(shiftIndices("G[3] := G[J] + G[0];", {g}, 2, {}, nullptr, prm), std::string("G[52] := G[J] + G[200];"));
+        IndexRule r{"G", "=$MIN+$RANG*10+N()"};
+        indexStats(r, uses);
+        CHECK_EQ(shiftIndices("G[0] G[1] G[3]", {r}, 1, {}, nullptr), std::string("G[1] G[11] G[21]"));
+        std::string out, err;
+        CHECK(!copyFormula("=$INCONNU+1", 1, out, err));
+        CopyParams t = {{"PREFIXE", "ANT"}, {"BASE", "-5"}};
+        CHECK(copyFormula("=CONCAT($PREFIXE;N()+$BASE)", 7, out, err, 0, false, &t) && out == "ANT2");
+        Subst sb;
+        sb.from = {"X1"};
+        sb.to = {"X2"};
+        sb.index = {g};
+        sb.n = 1;
+        sb.params = prm;
+        CHECK_EQ(substText("X1 := G[3];", sb), std::string("X2 := G[51];"));
+    }
+    CHECK_EQ(insertLines("A;\nB;\nC;\n", 1, "X;"), std::string("A;\nX;\nB;\nC;\n"));
+    CHECK_EQ(insertLines("A;\nB;\nC;\n", 0, "X;\n"), std::string("X;\nA;\nB;\nC;\n"));
+    CHECK_EQ(insertLines("A;\nB;\nC;\n", 3, "X;"), std::string("A;\nB;\nC;\nX;\n"));
+    CHECK_EQ(insertLines("A;\nB;", 9, "X;"), std::string("A;\nB;\nX;\n"));
+    CHECK_EQ(insertLines("A;\nB;", 1, "X;"), std::string("A;\nX;\nB;"));
+    CHECK_EQ(insertLines("", 2, "X;"), std::string("X;\n"));
     // déplacer une section dans / hors d'une unité
     std::string text = readAll(zef);
     Project p; Document d;
@@ -1430,6 +1469,54 @@ static void testCopyFormulas(const std::string& zef) {
     CHECK(q.find("section", name, ub) >= 0);
     CHECK(q.find("section", name, ua) < 0);
     CHECK_EQ(q.unitSections(ub).size(), nb + 1);
+    CHECK(q.saveXef(f) == out);
+}
+
+static void testUnitVarDocs(const std::string& zef) {
+    std::string err, text = readAll(zef);
+    Project p; Document d;
+    if (text.empty() || !Project::load(text, p, d, err)) return;
+    int groups = 0;
+    for (size_t i = 0; i < p.segs.size(); ++i) {
+        if (!p.segs[i].isVarGroup()) continue;
+        ++groups;
+        Document g;
+        CHECK(p.varGroupDoc((int)i, g, err));
+        CHECK_EQ(g.vars.size(), p.segs[i].fields.size());
+        std::string before = p.segs[i].raw;
+        CHECK(!p.setVarGroupDoc((int)i, g));   // rien n'a changé : texte identique
+        CHECK(p.segs[i].raw == before);
+    }
+    CHECK(groups >= 8);
+    // ajout, modification d'une valeur d'élément, puis aller-retour par le fichier
+    std::string u = p.segs[p.units()[0]].name;
+    int v = p.unitVars(u, "privateLocalVariables", true);
+    Document g;
+    CHECK(p.varGroupDoc(v, g, err));
+    size_t n0 = g.vars.size();
+    Variable nv;
+    nv.name = "ESSAI_GRILLE";
+    nv.type = "ARRAY[0..2] OF INT";
+    nv.comment = "ajoutée par la grille";
+    nv.hasComment = true;
+    nv.setElemInit("[1]", "7");
+    g.add(nv);
+    CHECK(p.setVarGroupDoc(v, g));
+    CHECK_EQ(p.segs[v].fields.size(), n0 + 1);
+    CHECK(p.segs[v].raw.find("\t\t\t<variables name=\"ESSAI_GRILLE\"") != std::string::npos);
+    std::string out = p.saveXef(d);
+    Project q; Document f;
+    CHECK(Project::load(out, q, f, err));
+    int w = q.unitVars(u, "privateLocalVariables", false);
+    CHECK(w >= 0);
+    Document h;
+    CHECK(q.varGroupDoc(w, h, err));
+    int k = h.indexOfName("ESSAI_GRILLE");
+    CHECK(k >= 0);
+    if (k >= 0) {
+        CHECK(h.vars[k].elemInit("[1]") && *h.vars[k].elemInit("[1]") == "7");
+        CHECK_EQ(h.vars[k].comment, std::string("ajoutée par la grille"));
+    }
     CHECK(q.saveXef(f) == out);
 }
 
@@ -1460,6 +1547,7 @@ int main(int argc, char** argv) {
     testUnits(argc > 3 ? argv[3] : "tests/fixtures/unites.ZEF");
     testSubst(argc > 2 ? argv[2] : "tests/fixtures/projet.XEF", argc > 3 ? argv[3] : "tests/fixtures/unites.ZEF");
     testCopyFormulas(argc > 3 ? argv[3] : "tests/fixtures/unites.ZEF");
+    testUnitVarDocs(argc > 3 ? argv[3] : "tests/fixtures/unites.ZEF");
     testCodeSearch(argc > 2 ? argv[2] : "tests/fixtures/projet.XEF", argc > 3 ? argv[3] : "tests/fixtures/unites.ZEF");
     std::printf("%d vérifications réussies, %d échec(s)\n", g_ok, g_fail);
     return g_fail ? 1 : 0;

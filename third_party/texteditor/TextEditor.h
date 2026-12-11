@@ -251,6 +251,10 @@ public:
 	void SelectWordUnderCursor();
 	void SelectAll();
 	bool HasSelection() const;
+	Coordinates GetSelectionStart() const { return mState.mSelectionStart; }
+	Coordinates GetSelectionEnd() const { return mState.mSelectionEnd; }
+	Coordinates CoordinatesAtScreenPos(const ImVec2& aPosition) const { return ScreenPosToCoordinates(aPosition); }
+	std::string WordUnderCursor() const { return GetWordUnderCursor(); }
 
 	void Copy();
 	void Cut();

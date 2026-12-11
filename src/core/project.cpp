@@ -951,6 +951,54 @@ int Project::unitVars(const std::string& unit, const std::string& tag, bool crea
     return pos;
 }
 
+// partie intérieure d'un groupe de variables : [a, b) dans raw (vide pour une balise auto-fermée)
+static bool groupInner(const Segment& s, size_t& a, size_t& b) {
+    a = s.raw.find('>');
+    if (a == std::string::npos) return false;
+    if (a > 0 && s.raw[a - 1] == '/') { b = a = std::string::npos; return true; }
+    ++a;
+    b = s.raw.rfind("</" + s.tag + ">");
+    return b != std::string::npos && b >= a;
+}
+
+bool Project::varGroupDoc(int seg, Document& d, std::string& err) const {
+    if (seg < 0 || seg >= (int)segs.size() || !segs[seg].isVarGroup()) { err = "pas un groupe de variables"; return false; }
+    const Segment& s = segs[seg];
+    size_t a, b;
+    if (!groupInner(s, a, b)) { err = "groupe de variables illisible"; return false; }
+    std::string inner = a == std::string::npos ? eol + ind(2) : s.raw.substr(a, b - a);
+    std::string text = "<VariablesExchangeFile>" + eol + "<dataBlock>" + inner + "</dataBlock>" + eol + "</VariablesExchangeFile>" + eol;
+    d = Document();
+    if (!Document::load(text, d, err)) return false;
+    d.eol = eol;
+    if (d.vars.empty()) d.indent = ind(3);
+    syncTypes(d);
+    return true;
+}
+
+bool Project::setVarGroupDoc(int seg, const Document& d) {
+    if (seg < 0 || seg >= (int)segs.size() || !segs[seg].isVarGroup()) return false;
+    Segment& s = segs[seg];
+    std::string t = d.save();
+    size_t ta = t.find("<dataBlock>"), tb = t.rfind("</dataBlock>");
+    if (ta == std::string::npos || tb == std::string::npos) return false;
+    ta += 11;
+    std::string inner = t.substr(ta, tb - ta);
+    size_t a, b;
+    if (!groupInner(s, a, b)) return false;
+    std::string nraw = a == std::string::npos ? "<" + s.tag + ">" + inner + "</" + s.tag + ">" : s.raw.substr(0, a) + inner + s.raw.substr(b);
+    if (nraw == s.raw) return false;
+    Segment n;
+    n.tag = s.tag;
+    n.raw = nraw;
+    parseSegment(n);
+    s.raw = nraw;
+    s.fields = n.fields;
+    s.structDirty = false;
+    s.dirty = true;
+    return true;
+}
+
 void Project::setCode(int seg, int block, const std::string& text) {
     Segment& s = segs[seg];
     if (block < 0 || block >= (int)s.code.size() || s.code[block].text == text) return;
@@ -1101,7 +1149,7 @@ static std::string substImpl(const std::string& t, const Subst& sb, bool xmlText
 }
 
 std::string substText(const std::string& t, const Subst& s) {
-    return substImpl(s.index.empty() ? t : shiftIndices(t, s.index, s.n, s.units, s.warn), s, false);
+    return substImpl(s.index.empty() ? t : shiftIndices(t, s.index, s.n, s.units, s.warn, s.params), s, false);
 }
 
 std::string substXml(const std::string& x, const Subst& sb) {
@@ -1113,7 +1161,7 @@ std::string substXml(const std::string& x, const Subst& sb) {
             size_t e = x.find('<', i);
             if (e == std::string::npos) e = x.size();
             std::string chunk = x.substr(i, e - i);
-            if (!sb.index.empty()) chunk = shiftIndices(chunk, sb.index, sb.n, sb.units, sb.warn);
+            if (!sb.index.empty()) chunk = shiftIndices(chunk, sb.index, sb.n, sb.units, sb.warn, sb.params);
             o += substImpl(chunk, sb, true);
             i = e;
             continue;
@@ -1134,7 +1182,7 @@ std::string substXml(const std::string& x, const Subst& sb) {
                 if (z == std::string::npos || z > e) z = e;
                 o += c;
                 std::string val = x.substr(j + 1, z - j - 1);
-                if (!sb.index.empty()) val = shiftIndices(val, sb.index, sb.n, sb.units, sb.warn);
+                if (!sb.index.empty()) val = shiftIndices(val, sb.index, sb.n, sb.units, sb.warn, sb.params);
                 o += substImpl(val, sb, true);
                 if (z < x.size()) o += x[z];
                 j = z + 1;
@@ -1201,6 +1249,23 @@ std::vector<std::string> proposeFragments(const std::string& text, size_t max) {
     std::vector<std::string> r;
     for (auto& [k, n] : v) { if (r.size() >= max) break; r.push_back(spelled[k]); }
     return r;
+}
+
+std::string insertLines(const std::string& text, int line, const std::string& add) {
+    std::string a = add;
+    if (!a.empty() && a.back() != '\n') a += '\n';
+    size_t at = 0;
+    for (int l = 0; l < line && at != std::string::npos; ++l) {
+        at = text.find('\n', at);
+        if (at != std::string::npos) ++at;
+    }
+    if (line <= 0) at = 0;
+    if (at == std::string::npos || at >= text.size()) {
+        std::string t = text;
+        if (!t.empty() && t.back() != '\n') t += '\n';
+        return t + a;
+    }
+    return text.substr(0, at) + a + text.substr(at);
 }
 
 int Project::moveSectionTo(int seg, const std::string& unit, std::string& err) {

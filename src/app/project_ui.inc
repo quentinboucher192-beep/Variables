@@ -35,11 +35,142 @@ struct ProjUI {
 struct TabSlot { bool hasSheet = false; Sheet sheet; Pos anchor, cur; std::string quick; };
 TabSlot gOther;
 
-bool projModified() { return P.has && (P.modified || (gTab == 1 ? st.sheet.modified : gOther.sheet.modified)); }
-Sheet& projSheet() { return gTab == 1 ? st.sheet : gOther.sheet; }
+// Variables d'une unité : la grille de l'onglet XSY (st.sheet) affiche le groupe de variables de l'unité
+// le temps de sa vue ; la table des variables du projet attend dans UG.held. Chaque modification de la
+// grille est reportée dans le XML de l'unité (une seule étape d'annulation du projet par visite).
+struct UnitGridSlot {
+    Sheet sheet;
+    Pos anchor, cur;
+    std::string unit, tag, syncedRaw, quick;
+    uint64_t rev = 0;
+    bool built = false, snap = false;
+};
+struct UnitGrid {
+    std::map<std::string, UnitGridSlot> slots;   // « UNITÉ|tag »
+    std::string active;                          // clé de la grille affichée, vide = table du projet
+    Sheet held;
+    Pos heldAnchor, heldCur;
+    std::string heldQuick;
+    bool used = false;
+} UG;
+
+bool projModified();
+Sheet& projSheet() { return gTab == 1 ? (UG.active.empty() ? st.sheet : UG.held) : gOther.sheet; }
+bool projModified() { return P.has && (P.modified || projSheet().modified); }
+
+void projSnapshot(const std::string& label);
+void updateTitle();
+
+void ugSync() {
+    if (UG.active.empty()) return;
+    UnitGridSlot& sl = UG.slots[UG.active];
+    if (st.sheet.revision == sl.rev) return;
+    sl.rev = st.sheet.revision;
+    int seg = P.p.unitVars(sl.unit, sl.tag, false);
+    if (seg < 0) {
+        if (st.sheet.doc.vars.empty() || P.p.unitHeader(sl.unit) < 0) return;
+        if (!sl.snap) { projSnapshot("Variables de " + sl.unit); sl.snap = true; }
+        seg = P.p.unitVars(sl.unit, sl.tag, true);
+    }
+    Segment before = P.p.segs[seg];
+    if (!P.p.setVarGroupDoc(seg, st.sheet.doc)) return;
+    if (!sl.snap) {
+        Segment after = P.p.segs[seg];
+        P.p.segs[seg] = before;
+        projSnapshot("Variables de " + sl.unit);
+        P.p.segs[seg] = after;
+        sl.snap = true;
+    }
+    sl.syncedRaw = P.p.segs[seg].raw;
+    P.modified = true;
+    updateTitle();
+}
+
+void ugResetView() {
+    st.editing = false;
+    st.findResults.clear();
+    st.findIndex = -1;
+    gMap.rev = (uint64_t)-1;
+}
+
+// rend la grille au projet
+void ugLeave() {
+    if (UG.active.empty()) return;
+    ugSync();
+    UnitGridSlot& sl = UG.slots[UG.active];
+    sl.sheet = std::move(st.sheet);
+    sl.anchor = st.anchor;
+    sl.cur = st.cur;
+    sl.quick = st.quickBuf;
+    sl.snap = false;
+    st.sheet = std::move(UG.held);
+    UG.held = Sheet();
+    st.anchor = UG.heldAnchor;
+    st.cur = UG.heldCur;
+    std::snprintf(st.quickBuf, sizeof st.quickBuf, "%s", UG.heldQuick.c_str());
+    UG.active.clear();
+    ugResetView();
+}
+
+void ugClear() { ugLeave(); UG.slots.clear(); }
+
+void ugBuild(Sheet& sh, UnitGridSlot& sl, int seg) {
+    Document d;
+    std::string err;
+    if (seg < 0 || !P.p.varGroupDoc(seg, d, err)) {
+        const std::string& e = P.p.eol;
+        Document::load("<VariablesExchangeFile>" + e + "<dataBlock>" + e + "\t\t</dataBlock>" + e + "</VariablesExchangeFile>" + e, d, err);
+        d.eol = e;
+        d.indent = "\t\t\t";
+        P.p.syncTypes(d);
+    }
+    sh = Sheet();
+    sh.load(std::move(d), P.path);
+    sl.syncedRaw = seg >= 0 ? P.p.segs[seg].raw : std::string();
+    sl.rev = sh.revision;
+    sl.built = true;
+    sl.snap = false;
+}
+
+// affiche (prête) la grille des variables d'une unité ; à appeler à chaque image de la vue
+void ugShow(const std::string& unit, const std::string& tag) {
+    std::string key = toUpper(unit) + "|" + tag;
+    if (UG.active != key) ugLeave();
+    UG.used = true;
+    int seg = P.p.unitVars(unit, tag, false);
+    std::string raw = seg >= 0 ? P.p.segs[seg].raw : std::string();
+    UnitGridSlot& sl = UG.slots[key];
+    sl.unit = unit;
+    sl.tag = tag;
+    if (UG.active.empty()) {
+        if (!sl.built || sl.syncedRaw != raw) ugBuild(sl.sheet, sl, seg);
+        else {   // types du projet peut-être changés depuis
+            P.p.syncTypes(sl.sheet.doc);
+            sl.sheet.rebuildRows();
+            sl.sheet.validate();
+            sl.rev = sl.sheet.revision;
+        }
+        UG.held = std::move(st.sheet);
+        UG.heldAnchor = st.anchor;
+        UG.heldCur = st.cur;
+        UG.heldQuick = st.quickBuf;
+        st.sheet = std::move(sl.sheet);
+        sl.sheet = Sheet();
+        st.anchor = sl.anchor;
+        st.cur = sl.cur;
+        std::snprintf(st.quickBuf, sizeof st.quickBuf, "%s", sl.quick.c_str());
+        UG.active = key;
+        ugResetView();
+    } else if (sl.syncedRaw != raw) {   // changé ailleurs (annuler du projet, XML…)
+        ugBuild(st.sheet, sl, seg);
+        st.anchor = st.cur = Pos();
+        ugResetView();
+    }
+}
 
 void switchTab(int t) {
     if (t == gTab) return;
+    ugLeave();
     st.editing = false;
     std::swap(st.hasSheet, gOther.hasSheet);
     std::swap(st.sheet, gOther.sheet);
@@ -204,6 +335,7 @@ void openProjectText(const std::string& text, const std::string& path) {
     std::string err;
     if (!Project::load(text, p, d, err)) { toast("Projet illisible : " + err, true); return; }
     switchTab(1);
+    ugClear();
     P = ProjUI();
     P.has = true;
     P.p = std::move(p);
@@ -226,7 +358,9 @@ void openProjectText(const std::string& text, const std::string& path) {
 
 void commitEditors();
 void openCodeFind(bool replace);
-void openDupSubst(int mode, int seg, const std::string& text);
+void openDupSubst(int mode, int seg, const std::string& text, int block = -1, int l0 = -1, int l1 = -1);
+void codeFindFor(const std::string& word);
+void sectionCtx(int i);
 
 bool exportProjectTo(const std::string& path) {
     commitEditors();
@@ -314,6 +448,69 @@ void commitEditors() {
     }
 }
 
+// « Copier la sélection vers » : une entrée par bloc de code du projet
+void copyToItems(int seg, int b, const std::string& txt) {
+    for (size_t i = 0; i < P.p.segs.size(); ++i) {
+        auto& o = P.p.segs[i];
+        for (size_t k = 0; k < o.code.size(); ++k) {
+            if ((int)i == seg && (int)k == b) continue;
+            std::string un = o.unit.empty() ? std::string() : o.unit + " › ";
+            std::string lbl = (o.isSection() ? (o.tag == "SFCProgram" ? "SFC " + un + o.name + " · " + o.code[k].name : "Section " + un + o.name)
+                                             : o.tag == "FBSource" ? "DFB " + o.name + " · " + o.code[k].name : o.name) + "##" + std::to_string(i) + "_" + std::to_string(k);
+            if (menuItem(lbl.c_str())) {
+                commitEditors();
+                projSnapshot("Copier du code vers " + o.name);
+                std::string t = P.p.segs[i].code[k].text;
+                if (!t.empty() && t.back() != '\n') t += "\n";
+                t += txt;
+                if (t.back() != '\n') t += "\n";
+                P.p.setCode((int)i, (int)k, t);
+                toast(std::to_string(std::count(txt.begin(), txt.end(), '\n') + 1) + " ligne(s) ajoutée(s) à la fin de " + o.name);
+            }
+        }
+    }
+}
+
+// Copies ×N du code d'un éditeur : la sélection (lignes l0..l1) ou tout le bloc
+void dsFromEditor(int seg, int b, TextEditor& te) {
+    int l0 = -1, l1 = -1;
+    bool hasSel = te.HasSelection();
+    if (hasSel) {
+        auto a = te.GetSelectionStart(), e = te.GetSelectionEnd();
+        if (e < a) std::swap(a, e);
+        l0 = a.mLine;
+        l1 = e.mLine;
+        if (e.mColumn == 0 && l1 > l0) --l1;   // lignes entières sélectionnées
+    }
+    openDupSubst(1, seg, hasSel ? te.GetSelectedText() : P.p.segs[seg].code[b].text, b, l0, l1);
+}
+
+// menu du clic droit dans un éditeur ST (section, action / transition SFC, DFB)
+void codeCtxMenu(int seg, int b, TextEditor& te, bool& changed) {
+    bool hasSel = te.HasSelection(), ro = te.IsReadOnly();
+    if (menuItem("Couper", "Ctrl+X", false, hasSel && !ro)) { te.Cut(); changed = true; }
+    if (menuItem("Copier", "Ctrl+C", false, hasSel)) te.Copy();
+    if (menuItem("Coller", "Ctrl+V", false, !ro && ImGui::GetClipboardText() && *ImGui::GetClipboardText())) { te.Paste(); changed = true; }
+    if (menuItem("Tout sélectionner", "Ctrl+A")) te.SelectAll();
+    ImGui::Separator();
+    if (menuItem(hasSel ? "Copies ×N de la sélection…" : "Copies ×N de ce code…")) dsFromEditor(seg, b, te);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Écrire ce code plusieurs fois avec des variables différentes : dans cette section\n(juste après / avant la sélection, aux mêmes lignes, à la fin) ou dans d'autres sections");
+    if (ImGui::BeginMenu("Copier la sélection vers", hasSel)) {
+        copyToItems(seg, b, te.GetSelectedText());
+        ImGui::EndMenu();
+    }
+    std::string word = hasSel ? trim(te.GetSelectedText()) : te.WordUnderCursor();
+    bool ident = !word.empty() && word.size() < 80 && word.find_first_of("\n;:=()") == std::string::npos;
+    if (menuItem(("Chercher « " + (ident ? word : std::string("…")) + " » dans le code").c_str(), nullptr, false, ident)) codeFindFor(word);
+    if (P.p.segs[seg].isSection()) {
+        ImGui::Separator();
+        if (ImGui::BeginMenu(("Section " + P.p.segs[seg].name).c_str())) {
+            sectionCtx(seg);
+            ImGui::EndMenu();
+        }
+    }
+}
+
 // dessine l'éditeur d'un bloc de code et reporte les modifications dans le projet
 void codeEditor(int seg, int b, float height) {
     Segment& s = P.p.segs[seg];
@@ -322,7 +519,20 @@ void codeEditor(int seg, int b, float height) {
     ImGui::PushFont(fMono);
     te.Render(("##code" + edKey(s, b)).c_str(), ImVec2(0, height), true);
     ImGui::PopFont();
-    if (te.IsTextChanged()) {
+    std::string pop = "##stctx" + edKey(s, b);
+    if (ImGui::IsItemHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Right)) {
+        if (!te.HasSelection()) te.SetCursorPosition(te.CoordinatesAtScreenPos(ImGui::GetMousePos()));
+        ImGui::OpenPopup(pop.c_str());
+    }
+    bool changed = false;
+    if (ImGui::BeginPopup(pop.c_str())) {
+        std::string nm = s.name, un = s.unit, tg = s.tag;
+        codeCtxMenu(seg, b, te, changed);
+        ImGui::EndPopup();
+        // la section a pu être déplacée par le sous-menu Section : on s'arrête là pour cette image
+        if (seg >= (int)P.p.segs.size() || P.p.segs[seg].name != nm || P.p.segs[seg].unit != un || P.p.segs[seg].tag != tg) return;
+    }
+    if (te.IsTextChanged() || changed) {
         std::string t = edText(te, s.code[b].text);
         if (t != s.code[b].text) {
             if (!P.modified) updateTitle();
@@ -353,30 +563,11 @@ void codeToolbar(int seg, int b) {
         ImGui::SetTooltip(hasSel ? "Ajoute le texte sélectionné à la fin d'une autre section ST (ou action / transition SFC, ou DFB)."
                                  : "Sélectionnez du code d'abord (ou utilisez Ctrl+C / Ctrl+V entre deux sections).");
     ImGui::SameLine();
-    if (btn("Copies ×N…")) openDupSubst(1, seg, hasSel ? te.GetSelectedText() : s.code[b].text);
+    if (btn("Copies ×N…")) dsFromEditor(seg, b, te);
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Écrire ce code (la sélection, ou tout le bloc) dans plusieurs sections à la fois,\navec des variables différentes dans chacune");
     if (ImGui::BeginPopup("##copyto")) {
-        std::string txt = te.GetSelectedText();
-        for (size_t i = 0; i < P.p.segs.size(); ++i) {
-            auto& o = P.p.segs[i];
-            for (size_t k = 0; k < o.code.size(); ++k) {
-                if ((int)i == seg && (int)k == b) continue;
-                std::string un = o.unit.empty() ? std::string() : o.unit + " › ";
-                std::string lbl = (o.isSection() ? (o.tag == "SFCProgram" ? "SFC " + un + o.name + " · " + o.code[k].name : "Section " + un + o.name)
-                                                 : o.tag == "FBSource" ? "DFB " + o.name + " · " + o.code[k].name : o.name) + "##" + std::to_string(i) + "_" + std::to_string(k);
-                if (menuItem(lbl.c_str())) {
-                    commitEditors();
-                    projSnapshot("Copier du code vers " + o.name);
-                    std::string t = P.p.segs[i].code[k].text;
-                    if (!t.empty() && t.back() != '\n') t += "\n";
-                    t += txt;
-                    if (t.back() != '\n') t += "\n";
-                    P.p.setCode((int)i, (int)k, t);
-                    toast(std::to_string(std::count(txt.begin(), txt.end(), '\n') + 1) + " ligne(s) ajoutée(s) à la fin de " + o.name);
-                }
-            }
-        }
+        copyToItems(seg, b, te.GetSelectedText());
         ImGui::EndPopup();
     }
 }
@@ -1165,6 +1356,16 @@ void ldEditor(int seg) {
         }
         ImGui::Separator();
         if (menuItem("Effacer la cellule")) { int k = LE.tool; LE.tool = LdEdState::T_ERASE; ldPlace(seg, LE.r, LE.c); LE.tool = (LdEdState::Tool)k; }
+        ImGui::Separator();
+        std::string cv;
+        if (LE.r >= 0 && LE.r < (int)g.rows.size() && LE.c >= 0 && LE.c < (int)g.rows[LE.r].size()) cv = g.rows[LE.r][LE.c].var;
+        if (menuItem(("Chercher « " + (cv.empty() ? std::string("…") : cv) + " » dans le code").c_str(), nullptr, false, !cv.empty())) codeFindFor(cv);
+        if (menuItem("Copies ×N de cette section…")) openDupSubst(0, seg, "");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Copier ce schéma dans de nouvelles sections avec des variables différentes");
+        if (ImGui::BeginMenu(("Section " + P.p.segs[seg].name).c_str())) {
+            sectionCtx(seg);
+            ImGui::EndMenu();
+        }
         ImGui::EndPopup();
     }
     // clavier
@@ -1468,6 +1669,16 @@ void sfcView(int seg, float width) {
             dl->AddText(ImVec2(cx + 12 * S, y0 + rh * 0.4f), C_TEXT, ("→ " + it.name).c_str());
         }
     }
+    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && ImGui::IsMouseReleased(ImGuiMouseButton_Right)) ImGui::OpenPopup("##sfcctx");
+    if (ImGui::BeginPopup("##sfcctx")) {
+        if (menuItem("Copies ×N de ce Grafcet…")) openDupSubst(0, seg, "");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Copier ce Grafcet (étapes, actions, transitions) dans de nouvelles sections\navec des variables et des noms d'étapes différents");
+        if (ImGui::BeginMenu(("Section " + s.name).c_str())) {
+            sectionCtx(seg);
+            ImGui::EndMenu();
+        }
+        ImGui::EndPopup();
+    }
     ImGui::EndChild();
     ImGui::EndGroup();
 }
@@ -1605,6 +1816,19 @@ void dfbView(int seg) {
     codeEditor(seg, b, 0);
 }
 
+// la grille de l'onglet XSY (barre d'outils, barre de formule, grille, état, clavier) sur st.sheet
+void gridPane() {
+    editorToolbar(false);
+    formulaBar();
+    float statusH = ImGui::GetFontSize() + 14 * S;
+    float bodyH = ImGui::GetContentRegionAvail().y - statusH;
+    ImGui::BeginChild("##gridhost", ImVec2(0, bodyH), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    grid();
+    ImGui::EndChild();
+    statusBar();
+    if (!ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) && ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows)) gridKeyboard();
+}
+
 // texte XML complet d'une unité (lecture)
 std::string unitXml(int h) {
     std::string t = P.p.segs[h].raw;
@@ -1645,23 +1869,10 @@ void unitView(int h) {
     int t = P.dfbGroup;
     if (t < (int)shown.size()) {
         const G& g = gs[shown[t]];
-        textDim("%s", g.help);
-        int v = P.p.unitVars(unit, g.tag, false);
-        std::vector<PField> fs = v >= 0 ? P.p.segs[v].fields : std::vector<PField>();
-        if (fieldTable("##uvars", fs, true, "une variable")) {
-            projSnapshot("Modifier les variables de " + unit);
-            v = P.p.unitVars(unit, g.tag, true);
-            P.p.segs[v].fields = fs;
-            P.p.touchFields(v);
-            P.modified = true;
-        }
-        std::vector<PField> all;
-        for (int k = 0; k < 5; ++k) {
-            int w = P.p.unitVars(unit, gs[k].tag, false);
-            if (w >= 0) all.insert(all.end(), P.p.segs[w].fields.begin(), P.p.segs[w].fields.end());
-        }
-        std::string w = checkFields(all);
-        if (!w.empty()) { ImGui::SameLine(); ImGui::TextColored(v4(C_RED), "%s", w.c_str()); }
+        textDim("%s  Même grille que la table des variables : formules, étirer, dupliquer, filtres, tri, Ctrl+F… Ctrl+Z annule dans la grille.", g.help);
+        ugShow(unit, g.tag);
+        gridPane();
+        ugSync();
         return;
     }
     if (t == (int)shown.size()) {
@@ -2163,15 +2374,7 @@ void projectToolbar() {
 
 void projectContent() {
     if (P.node == ProjUI::N_VARS) {
-        editorToolbar(false);
-        formulaBar();
-        float statusH = ImGui::GetFontSize() + 14 * S;
-        float bodyH = ImGui::GetContentRegionAvail().y - statusH;
-        ImGui::BeginChild("##gridhost", ImVec2(0, bodyH), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-        grid();
-        ImGui::EndChild();
-        statusBar();
-        if (!ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) && ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows)) gridKeyboard();
+        gridPane();
         return;
     }
     if (P.node == ProjUI::N_CONFIG) {
@@ -2306,8 +2509,16 @@ void openCodeFind(bool replace) {
     CF.replace = CF.replace || replace;
 }
 
+void runCodeFind();
+void codeFindFor(const std::string& word) {
+    std::snprintf(CF.q, sizeof CF.q, "%s", word.c_str());
+    CF.text = !parsePathQuery(word).valid();
+    openCodeFind(false);
+    runCodeFind();
+}
+
 bool codeFindInstead(bool replace) {    // Ctrl+F dans l'onglet Projet, hors table des variables
-    if (gTab != 1 || !P.has || P.node == ProjUI::N_VARS) return false;
+    if (gTab != 1 || !P.has || P.node == ProjUI::N_VARS || !UG.active.empty()) return false;
     openCodeFind(replace);
     return true;
 }
@@ -2520,11 +2731,20 @@ struct DupSubState {
     int mode = 0;
     std::string srcName, srcUnit;          // section source (mode 0)
     std::string text;                      // code source (modes 1 et 2)
+    // mode 1 : où insérer dans chaque section cible
+    enum { AT_END, AT_TOP, AT_LINE, AFTER_SEL, BEFORE_SEL };
+    int pos = AT_END;
+    int line = 1;                          // AT_LINE (1 = première ligne)
+    int srcBlock = -1, selL0 = -1, selL1 = -1;   // bloc et lignes (0…) de la sélection d'origine
+    bool sized = false;
     std::vector<std::string> from;
     struct Row { std::vector<std::string> to; std::string name, unit, target; };   // target : « unité/section » (mode 1)
     std::vector<Row> rows;
     bool whole = false;
     std::vector<IndexRule> idx;            // indices de tableaux recalculés par formule
+    std::vector<std::vector<IndexUse>> uses;   // indices d'origine de chaque tableau (dans le code source)
+    std::string usesKey;
+    std::vector<std::pair<std::string, std::string>> params;   // $NOM → valeur ou formule (N())
     int sel = 0;
     std::string err;
     // aperçu
@@ -2534,6 +2754,34 @@ struct DupSubState {
 } DS;
 
 int dsSource() { return P.p.find("section", DS.srcName, DS.srcUnit); }
+
+// le code vient d'une section ST (bloc 0) : on peut le recopier dans la même section
+bool dsSrcIsST() {
+    int s = dsSource();
+    return s >= 0 && DS.srcBlock == 0 && P.p.segs[s].lang == Lang::ST;
+}
+bool dsIsSrc(const std::string& target) { return dsSrcIsST() && iequals(target, DS.srcUnit + "/" + DS.srcName); }
+
+// ligne (0…) avant laquelle insérer dans une section cible ; INT_MAX = à la fin
+int dsInsertLine() {
+    switch (DS.pos) {
+        case DupSubState::AT_TOP: return 0;
+        case DupSubState::AT_LINE: return std::max(0, DS.line - 1);
+        case DupSubState::AFTER_SEL: return DS.selL0 >= 0 ? DS.selL1 + 1 : INT_MAX;
+        case DupSubState::BEFORE_SEL: return DS.selL0 >= 0 ? DS.selL0 : INT_MAX;
+        default: return INT_MAX;
+    }
+}
+
+std::string dsPosLabel(bool same) {
+    switch (DS.pos) {
+        case DupSubState::AT_TOP: return "inséré au début";
+        case DupSubState::AT_LINE: return "inséré à la ligne " + std::to_string(std::max(1, DS.line));
+        case DupSubState::AFTER_SEL: return same ? "juste après la sélection" : "inséré après la ligne " + std::to_string(DS.selL1 + 1);
+        case DupSubState::BEFORE_SEL: return same ? "juste avant la sélection" : "inséré à la ligne " + std::to_string(DS.selL0 + 1);
+        default: return "ajouté à la fin";
+    }
+}
 
 std::string dsSourceText() {     // texte où chercher les fragments
     if (DS.mode != 0) return DS.text;
@@ -2554,9 +2802,28 @@ std::string dsSourceText() {     // texte où chercher les fragments
 }
 
 // valeur d'une cellule : texte tel quel, ou formule (=…) avec N() = numéro de la copie
-std::string dsCell(const std::string& v, size_t k, std::string* err = nullptr) {
+// paramètres $NOM calculés pour la copie k (chacun peut utiliser les précédents)
+CopyParams dsParams(size_t k, std::string* err = nullptr) {
+    CopyParams acc;
+    for (auto& [name, val] : DS.params) {
+        std::string nm = trim(name);
+        if (!nm.empty() && nm[0] == '$') nm = nm.substr(1);
+        if (nm.empty()) continue;
+        std::string out, e;
+        if (!copyFormula(val, (long)k + 1, out, e, 0, false, &acc)) {
+            if (err && err->empty()) *err = "paramètre $" + nm + " : " + e;
+            out = val;
+        }
+        acc.push_back({nm, out});
+    }
+    return acc;
+}
+
+std::string dsCell(const std::string& v, size_t k, std::string* err = nullptr, const CopyParams* prm = nullptr) {
     std::string out, e;
-    if (!copyFormula(v, (long)k + 1, out, e)) {
+    CopyParams own;
+    if (!prm && !DS.params.empty() && v.find('$') != std::string::npos) { own = dsParams(k); prm = &own; }
+    if (!copyFormula(v, (long)k + 1, out, e, 0, false, prm)) {
         if (err && err->empty()) *err = "formule " + v + " : " + e;
         return v;
     }
@@ -2574,13 +2841,72 @@ Subst dsSubst(size_t k, std::string* err = nullptr, std::vector<std::string>* wa
     Subst sb;
     sb.from = DS.from;
     sb.to.resize(sb.from.size());
-    for (size_t c = 0; c < sb.from.size(); ++c) sb.to[c] = dsCell(c < r.to.size() ? r.to[c] : std::string(), k, err);
+    sb.params = dsParams(k, err);
+    for (size_t c = 0; c < sb.from.size(); ++c) sb.to[c] = dsCell(c < r.to.size() ? r.to[c] : std::string(), k, err, &sb.params);
     sb.wholeWord = DS.whole;
-    for (auto& x : DS.idx) if (!trim(x.var).empty() && !trim(x.formula).empty()) sb.index.push_back(x);
+    for (auto& x : DS.idx) if (!trim(x.var).empty()) sb.index.push_back(x);
     sb.n = (long)k + 1;
     sb.units = dsUnitNames();
     sb.warn = warn;
     return sb;
+}
+
+// indices d'origine de chaque tableau, recalculés quand le code source ou les tableaux changent
+void dsRefreshUses() {
+    std::string src = dsSourceText();
+    std::string key = src;
+    for (auto& r : DS.idx) key += "\x01" + r.var;
+    if (key == DS.usesKey && DS.uses.size() == DS.idx.size()) return;
+    DS.usesKey = key;
+    DS.uses.clear();
+    auto units = dsUnitNames();
+    for (auto& r : DS.idx) {
+        DS.uses.push_back(trim(r.var).empty() ? std::vector<IndexUse>() : arrayIndexUses(src, r.var, units));
+        indexStats(r, DS.uses.back());
+    }
+}
+
+const char* ixModeName(int m) {
+    switch (m) {
+        case IX_FORMULA: return "Formule";
+        case IX_CONST: return "Constante";
+        case IX_NEXT: return "À la suite";
+        case IX_STEP: return "Pas";
+        case IX_KEEP: return "Inchangé";
+        default: return "(comme le tableau)";
+    }
+}
+
+const char* ixModeHint(int m) {
+    switch (m) {
+        case IX_FORMULA: return "=INDICE()+10*N()";
+        case IX_CONST: return "12, ou =50+N(), ou $DEBUT";
+        case IX_STEP: return "10, ou $PAS";
+        default: return "";
+    }
+}
+
+// combo du réglage d'un indice ; withDefault : propose « comme le tableau »
+bool ixModeCombo(const char* id, int& m, bool withDefault) {
+    bool ch = false;
+    if (ImGui::BeginCombo(id, ixModeName(m))) {
+        static const int order[] = {IX_DEFAULT, IX_NEXT, IX_STEP, IX_CONST, IX_FORMULA, IX_KEEP};
+        for (int k : order) {
+            if (k == IX_DEFAULT && !withDefault) continue;
+            if (ImGui::Selectable(ixModeName(k), m == k)) { m = k; ch = true; }
+            if (ImGui::IsItemHovered()) {
+                const char* t = k == IX_FORMULA ? "Formule de la grille : INDICE() = indice d'origine, N() = n° de copie, $MIN $MAX $NB $ETENDUE $RANG, vos $PARAMÈTRES"
+                              : k == IX_CONST   ? "Même indice dans chaque copie (ou une formule de N() : =50+N())"
+                              : k == IX_NEXT    ? "À la suite : indice + N() × étendue des indices d'origine (MAX-MIN+1) ; [0..3] → [4..7], [8..11]…"
+                              : k == IX_STEP    ? "Indice + N() × pas"
+                              : k == IX_KEEP    ? "L'indice ne change pas"
+                                                : "Réglage choisi pour tout le tableau";
+                ImGui::SetTooltip("%s", t);
+            }
+        }
+        ImGui::EndCombo();
+    }
+    return ch;
 }
 
 std::string dsName(size_t k) {   // nom de la nouvelle section (mode 0 / 2)
@@ -2664,9 +2990,17 @@ bool dsPick(const char* id, const std::vector<std::pair<std::string, int>>& item
     return r;
 }
 
-void openDupSubst(int mode, int seg, const std::string& text) {
+void openDupSubst(int mode, int seg, const std::string& text, int block, int l0, int l1) {
     commitEditors();
+    DS.sized = DS.open ? DS.sized : false;
+    DS.srcBlock = block;
+    DS.selL0 = l0;
+    DS.selL1 = std::max(l0, l1);
+    DS.pos = l0 >= 0 ? DupSubState::AFTER_SEL : DupSubState::AT_END;
+    DS.line = l0 >= 0 ? l0 + 1 : 1;
     DS.idx.clear();
+    DS.uses.clear();
+    DS.usesKey.clear();
     DS.open = true;
     DS.focus = true;
     DS.mode = mode;
@@ -2674,6 +3008,7 @@ void openDupSubst(int mode, int seg, const std::string& text) {
     DS.sel = 0;
     DS.prevText = "\x01";
     if (seg >= 0 && seg < (int)P.p.segs.size() && P.p.segs[seg].isSection()) { DS.srcName = P.p.segs[seg].name; DS.srcUnit = P.p.segs[seg].unit; }
+    else if (mode != 0) { DS.srcName.clear(); DS.srcUnit.clear(); }
     if (mode != 0) DS.text = text;
     // fragments proposés, et deux copies en série pour démarrer
     DS.from.clear();
@@ -2684,6 +3019,7 @@ void openDupSubst(int mode, int seg, const std::string& text) {
         DupSubState::Row r;
         for (auto& f : DS.from) r.to.push_back(f.empty() ? "" : seriesNext(f, k));
         r.unit = DS.srcUnit;
+        if (mode == 1 && dsSrcIsST()) r.target = DS.srcUnit + "/" + DS.srcName;   // dans la même section par défaut
         DS.rows.push_back(r);
     }
 }
@@ -2726,11 +3062,13 @@ std::set<std::string> unknownRoots(const std::string& code, const std::string& u
 void dsApply() {
     commitEditors();
     Project backup = P.p;
-    std::string label = DS.mode == 0 ? "Copies de " + DS.srcName : DS.mode == 1 ? "Code ajouté à " + std::to_string(DS.rows.size()) + " sections" : "Nouvelles sections";
+    std::string label = DS.mode == 0 ? "Copies de " + DS.srcName : DS.mode == 1 ? std::to_string(DS.rows.size()) + " copie(s) de code" : "Nouvelles sections";
     projSnapshot(label);
     std::string err;
     int first = -1;
     std::string prevName, prevUnit;
+    std::vector<int> tOrder;                // mode 1 : sections cibles, dans l'ordre des lignes
+    std::map<int, std::string> tAdd;        // code à insérer (les copies d'une même cible, dans l'ordre)
     for (size_t k = 0; k < DS.rows.size() && err.empty(); ++k) {
         const auto& r = DS.rows[k];
         std::string fe;
@@ -2753,11 +3091,9 @@ void dsApply() {
             int t = sl == std::string::npos ? -1 : P.p.find("section", r.target.substr(sl + 1), r.target.substr(0, sl));
             if (t < 0 || P.p.segs[t].lang != Lang::ST || P.p.segs[t].code.empty()) { err = "ligne " + std::to_string(k + 1) + " : choisissez une section ST cible"; break; }
             std::string add = substText(DS.text, sb);
-            std::string cur = P.p.segs[t].code[0].text;
-            if (!cur.empty() && cur.back() != '\n') cur += "\n";
-            cur += add;
-            if (!cur.empty() && cur.back() != '\n') cur += "\n";
-            P.p.setCode(t, 0, cur);
+            if (!add.empty() && add.back() != '\n') add += "\n";
+            if (!tAdd.count(t)) tOrder.push_back(t);
+            tAdd[t] += add;
             if (first < 0) first = t;
         } else {
             std::string name = dsName(k);
@@ -2776,6 +3112,8 @@ void dsApply() {
             if (first < 0) first = n;
         }
     }
+    if (err.empty())
+        for (int t : tOrder) P.p.setCode(t, 0, insertLines(P.p.segs[t].code[0].text, dsInsertLine(), tAdd[t]));
     if (!err.empty()) {
         P.p = backup;
         P.undo.pop_back();
@@ -2786,15 +3124,19 @@ void dsApply() {
     P.modified = true;
     for (auto& [key, e] : P.eds) e.loaded = "\x01";
     updateTitle();
-    toast(label + " : " + std::to_string(DS.rows.size()) + (DS.mode == 1 ? " section(s) complétée(s)" : " section(s) créée(s)"));
+    toast(DS.mode == 1 ? label + " insérée(s) dans " + std::to_string(tOrder.size()) + " section(s)" : label + " : " + std::to_string(DS.rows.size()) + " section(s) créée(s)");
     if (first >= 0) selectSeg(first);
     DS.open = false;
 }
 
 void dupSubstWindow() {
     if (!DS.open) return;
-    ImGui::SetNextWindowSize(ImVec2(1060 * S, 680 * S), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
+    if (!DS.sized) {   // à chaque ouverture : presque tout l'écran
+        ImGuiViewport* vp = ImGui::GetMainViewport();
+        ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x * 0.94f, vp->WorkSize.y * 0.92f), ImGuiCond_Always);
+        ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+        DS.sized = true;
+    }
     ImGui::PushStyleColor(ImGuiCol_Text, v4(C_WHITE));
     bool vis = ImGui::Begin("Copies avec substitution de variables###dupsub", &DS.open, ImGuiWindowFlags_NoCollapse);
     ImGui::PopStyleColor();
@@ -2808,7 +3150,7 @@ void dupSubstWindow() {
     if (ImGui::RadioButton("Une section entière", DS.mode == 0) && src >= 0) { DS.mode = 0; DS.prevText = "\x01"; }
     if (src < 0 && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Choisissez d'abord une section dans l'arbre.");
     ImGui::SameLine();
-    if (ImGui::RadioButton("Du code ST → à la fin de sections existantes", DS.mode == 1)) { DS.mode = 1; DS.prevText = "\x01"; }
+    if (ImGui::RadioButton("Du code ST → dans des sections existantes (ou la même)", DS.mode == 1)) { DS.mode = 1; DS.prevText = "\x01"; }
     ImGui::SameLine();
     if (ImGui::RadioButton("Du code ST → nouvelles sections", DS.mode == 2)) { DS.mode = 2; DS.prevText = "\x01"; }
     if (DS.mode == 0) {
@@ -2824,8 +3166,43 @@ void dupSubstWindow() {
     } else {
         textDim("Code à copier (tapez-le ou collez-le ; les fragments de la table seront remplacés dans chaque copie) :");
         ImGui::PushFont(fMono);
-        if (ImGui::InputTextMultiline("##dstext", &DS.text, ImVec2(-1, 7 * ImGui::GetTextLineHeightWithSpacing()), ImGuiInputTextFlags_AllowTabInput)) DS.prevText = "\x01";
+        float th = std::max(8 * ImGui::GetTextLineHeightWithSpacing(), ImGui::GetContentRegionAvail().y * 0.22f);
+        if (ImGui::InputTextMultiline("##dstext", &DS.text, ImVec2(-1, th), ImGuiInputTextFlags_AllowTabInput)) DS.prevText = "\x01";
         ImGui::PopFont();
+        if (DS.mode == 1) {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("Où insérer :");
+            ImGui::SameLine();
+            bool hasSel = DS.selL0 >= 0;
+            ImGui::RadioButton("à la fin", &DS.pos, DupSubState::AT_END);
+            ImGui::SameLine();
+            ImGui::RadioButton("au début", &DS.pos, DupSubState::AT_TOP);
+            ImGui::SameLine();
+            ImGui::RadioButton("à la ligne", &DS.pos, DupSubState::AT_LINE);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Insère les copies avant cette ligne, dans chaque section cible (aux mêmes lignes partout).");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(90 * S);
+            if (ImGui::InputInt("##dsline", &DS.line)) { DS.line = std::max(1, DS.line); DS.pos = DupSubState::AT_LINE; }
+            ImGui::SameLine(0, 16 * S);
+            ImGui::BeginDisabled(!hasSel);
+            ImGui::RadioButton("juste après la sélection", &DS.pos, DupSubState::AFTER_SEL);
+            ImGui::SameLine();
+            ImGui::RadioButton("juste avant la sélection", &DS.pos, DupSubState::BEFORE_SEL);
+            ImGui::EndDisabled();
+            if (hasSel) {
+                ImGui::SameLine();
+                textDim("(sélection : lignes %d à %d)", DS.selL0 + 1, DS.selL1 + 1);
+            } else if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("Sélectionnez du code dans l'éditeur puis clic droit → « Copies ×N de la sélection ».");
+            if (dsSrcIsST()) {
+                ImGui::SameLine(0, 16 * S);
+                if (btn(("Toutes dans " + DS.srcName).c_str())) {
+                    for (auto& r : DS.rows) r.target = DS.srcUnit + "/" + DS.srcName;
+                    DS.prevText = "\x01";
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Toutes les copies dans la section d'origine (les copies se suivent, dans l'ordre des lignes)");
+            }
+        }
     }
     ImGui::Separator();
     // ---- substitutions
@@ -2910,7 +3287,8 @@ void dupSubstWindow() {
     std::vector<std::string> unitNames = {""};
     for (int h : P.p.units()) unitNames.push_back(P.p.segs[h].name);
     int nCols = 2 + (DS.mode == 1 ? 1 : 2) + (int)DS.from.size() + 1;
-    float tableH = std::min(ImGui::GetContentRegionAvail().y * 0.45f, (DS.rows.size() + 3) * (ImGui::GetFrameHeight() + 6 * S));
+    float rowH = ImGui::GetFrameHeight() + 6 * S;
+    float tableH = std::min(ImGui::GetContentRegionAvail().y * 0.32f, std::max<float>((float)DS.rows.size() + 2.5f, 4.5f) * rowH);
     int delRow = -1, delCol = -1;
     if (ImGui::BeginTable("##dstab", nCols, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX | ImGuiTableFlags_SizingFixedFit,
                           ImVec2(0, tableH))) {
@@ -2982,14 +3360,14 @@ void dupSubstWindow() {
                     for (int i : stSecs) {
                         const Segment& s = P.p.segs[i];
                         std::string key = s.unit + "/" + s.name;
-                        std::string l = (s.unit.empty() ? "" : s.unit + " › ") + s.name;
+                        std::string l = (s.unit.empty() ? "" : s.unit + " › ") + s.name + (dsIsSrc(key) ? "   (section d'origine)" : "");
                         if (!fu.empty() && toUpper(l).find(fu) == std::string::npos) continue;
                         if (ImGui::Selectable((l + "##" + std::to_string(i)).c_str(), key == r.target)) { r.target = key; dirty = true; }
                     }
                     ImGui::EndCombo();
                 }
                 if (r.target.empty()) { state = "section cible à choisir"; bad = true; }
-                else state = "ajouté à la fin";
+                else state = dsPosLabel(dsIsSrc(r.target));
             } else {
                 ImGui::TableNextColumn();
                 ImGui::SetNextItemWidth(-1);
@@ -3025,7 +3403,66 @@ void dupSubstWindow() {
         ImGui::EndTable();
     }
     // ---- indices de tableaux
-    textDim("Indices de tableaux : INDICE() = indice d'origine, N() = numéro de la copie (1, 2…). Ex. WCOMM[30] avec =INDICE()+10*N() → WCOMM[40], WCOMM[50]…");
+    // ---- paramètres et indices de tableaux (zone à hauteur limitée, défilante)
+    dsRefreshUses();
+    int nPrev = std::min<int>(3, (int)DS.rows.size());
+    std::vector<CopyParams> prmK;
+    for (int k = 0; k < nPrev; ++k) prmK.push_back(dsParams((size_t)k));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(FLT_MAX, std::max(120 * S, ImGui::GetContentRegionAvail().y * 0.55f)));
+    ImGui::BeginChild("##dsextra", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Borders);
+    // paramètres
+    {
+        ImGui::PushFont(fBold);
+        ImGui::TextUnformatted("Paramètres");
+        ImGui::PopFont();
+        ImGui::SameLine();
+        textDim("$NOM dans toute formule de cette fenêtre (noms, fragments, indices). Valeur : nombre, texte, ou =formule avec N().");
+        int delP = -1;
+        if (!DS.params.empty() && ImGui::BeginTable("##dsprm", 3 + nPrev, ImGuiTableFlags_Borders | ImGuiTableFlags_SizingFixedFit)) {
+            ImGui::TableSetupColumn("Nom", ImGuiTableColumnFlags_WidthFixed, 160 * S);
+            ImGui::TableSetupColumn("Valeur", ImGuiTableColumnFlags_WidthFixed, 300 * S);
+            for (int k = 0; k < nPrev; ++k) ImGui::TableSetupColumn(("Copie " + std::to_string(k + 1)).c_str(), ImGuiTableColumnFlags_WidthFixed, 110 * S);
+            ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 24 * S);
+            ImGui::TableHeadersRow();
+            ImGui::PushFont(fMono);
+            for (size_t i = 0; i < DS.params.size(); ++i) {
+                ImGui::PushID((int)i + 30000);
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::SetNextItemWidth(-1);
+                if (ImGui::InputTextWithHint("##pn", "$PAS", &DS.params[i].first, ImGuiInputTextFlags_CharsUppercase)) dirty = true;
+                ImGui::TableNextColumn();
+                ImGui::SetNextItemWidth(-1);
+                if (ImGui::InputTextWithHint("##pv", "10, ANT, ou =100*N()", &DS.params[i].second)) dirty = true;
+                std::string nm = trim(DS.params[i].first);
+                if (!nm.empty() && nm[0] == '$') nm = nm.substr(1);
+                for (int k = 0; k < nPrev; ++k) {
+                    ImGui::TableNextColumn();
+                    std::string v;
+                    for (auto& [a, b] : prmK[k]) if (iequals(a, nm)) v = b;
+                    ImGui::TextUnformatted(v.c_str());
+                }
+                ImGui::TableNextColumn();
+                if (ImGui::SmallButton("×")) delP = (int)i;
+                ImGui::PopID();
+            }
+            ImGui::PopFont();
+            ImGui::EndTable();
+        }
+        if (delP >= 0) { DS.params.erase(DS.params.begin() + delP); dirty = true; }
+        if (btn("+ Paramètre")) {
+            DS.params.push_back({"$P" + std::to_string(DS.params.size() + 1), "=N()"});
+            dirty = true;
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Ex. $PAS = 10, puis indice : Pas = $PAS ; ou $BASE = =100*N(), puis fragment : =CONCAT(\"MW\";$BASE)");
+    }
+    ImGui::Separator();
+    // indices de tableaux
+    ImGui::PushFont(fBold);
+    ImGui::TextUnformatted("Indices de tableaux");
+    ImGui::PopFont();
+    ImGui::SameLine();
+    textDim("choisissez le tableau : ses indices d'origine s'affichent, réglez-les ensemble ou un par un. Paramètres : $MIN $MAX $NB $ETENDUE $RANG, INDICE(), N().");
     int delIdx = -1;
     for (size_t x = 0; x < DS.idx.size(); ++x) {
         ImGui::PushID((int)x + 20000);
@@ -3033,23 +3470,95 @@ void dupSubstWindow() {
         ImGui::PushFont(fMono);
         if (btn((rule.var.empty() ? std::string("(choisir le tableau)") : rule.var).c_str(), false, ImVec2(240 * S, 0))) { ImGui::OpenPopup("##picka"); dsPickFilter.clear(); }
         std::string chosen;
-        if (dsPick("##picka", dsArrays(), chosen)) { rule.var = chosen; dirty = true; }
-        ImGui::SameLine();
-        ImGui::TextUnformatted("[ … ] →");
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(260 * S);
-        if (ImGui::InputTextWithHint("##if", "=INDICE()+10*N()", &rule.formula)) dirty = true;
+        if (dsPick("##picka", dsArrays(), chosen)) { rule.var = chosen; rule.per.clear(); dirty = true; }
         ImGui::PopFont();
         ImGui::SameLine();
+        ImGui::TextUnformatted("tous les indices :");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(150 * S);
+        if (ixModeCombo("##im", rule.mode, false)) dirty = true;
+        if (rule.mode == IX_FORMULA || rule.mode == IX_CONST || rule.mode == IX_STEP) {
+            ImGui::SameLine();
+            ImGui::PushFont(fMono);
+            ImGui::SetNextItemWidth(260 * S);
+            if (ImGui::InputTextWithHint("##if", ixModeHint(rule.mode), &rule.formula)) dirty = true;
+            ImGui::PopFont();
+        } else if (rule.mode == IX_NEXT && !rule.literals.empty()) {
+            ImGui::SameLine();
+            textDim("étendue %ld (indices %ld à %ld)", rule.literals.back() - rule.literals.front() + 1, rule.literals.front(), rule.literals.back());
+        }
+        ImGui::SameLine();
         if (ImGui::SmallButton("×")) delIdx = (int)x;
+        // indices d'origine
+        const auto& uses = x < DS.uses.size() ? DS.uses[x] : std::vector<IndexUse>();
+        if (!rule.var.empty() && uses.empty()) textDim("   Aucun accès indexé à %s dans le code source.", rule.var.c_str());
+        if (!uses.empty() && ImGui::BeginTable("##ixu", 4 + nPrev, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit)) {
+            ImGui::TableSetupColumn("Indice d'origine", ImGuiTableColumnFlags_WidthFixed, 150 * S);
+            ImGui::TableSetupColumn("Accès", ImGuiTableColumnFlags_WidthFixed, 50 * S);
+            ImGui::TableSetupColumn("Réglage", ImGuiTableColumnFlags_WidthFixed, 160 * S);
+            ImGui::TableSetupColumn("Valeur", ImGuiTableColumnFlags_WidthFixed, 220 * S);
+            for (int k = 0; k < nPrev; ++k) ImGui::TableSetupColumn(("Copie " + std::to_string(k + 1)).c_str(), ImGuiTableColumnFlags_WidthFixed, 140 * S);
+            ImGui::TableHeadersRow();
+            for (size_t u = 0; u < uses.size(); ++u) {
+                ImGui::PushID((int)u);
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::PushFont(fMono);
+                ImGui::Text("[%s]", uses[u].text.c_str());
+                ImGui::PopFont();
+                ImGui::TableNextColumn();
+                ImGui::Text("×%d", uses[u].count);
+                ImGui::TableNextColumn();
+                std::string key = indexKey(uses[u].text);
+                IndexSpec sp;
+                auto it = rule.per.find(key);
+                if (it != rule.per.end()) sp = it->second;
+                ImGui::SetNextItemWidth(-1);
+                if (ixModeCombo("##um", sp.mode, true)) {
+                    if (sp.mode == IX_DEFAULT) rule.per.erase(key);
+                    else rule.per[key] = sp;
+                    dirty = true;
+                }
+                ImGui::TableNextColumn();
+                if (sp.mode == IX_FORMULA || sp.mode == IX_CONST || sp.mode == IX_STEP) {
+                    ImGui::PushFont(fMono);
+                    ImGui::SetNextItemWidth(-1);
+                    if (ImGui::InputTextWithHint("##uv", ixModeHint(sp.mode), &sp.value)) { rule.per[key] = sp; dirty = true; }
+                    ImGui::PopFont();
+                }
+                for (int k = 0; k < nPrev; ++k) {
+                    ImGui::TableNextColumn();
+                    std::string out, e;
+                    ImGui::PushFont(fMono);
+                    if (newIndex(rule, uses[u].text, k + 1, prmK[k], out, e)) ImGui::Text("[%s]", out.c_str());
+                    else {
+                        ImGui::TextColored(v4(C_RED), "inchangé");
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", e.c_str());
+                    }
+                    ImGui::PopFont();
+                }
+                ImGui::PopID();
+            }
+            ImGui::EndTable();
+        }
         ImGui::PopID();
     }
     if (btn("+ Indices d'un tableau…")) {
-        DS.idx.push_back({"", "=INDICE()+N()"});
+        IndexRule r;
+        r.mode = IX_NEXT;
+        r.formula = "=INDICE()+N()";
+        DS.idx.push_back(r);
         dirty = true;
+        ImGui::OpenPopup("##picka_new");
+        dsPickFilter.clear();
     }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Recalcule les indices d'un tableau dans chaque copie (formule comme dans la grille)");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Recalcule les indices d'un tableau dans chaque copie : à la suite, pas, constante, formule…");
+    {
+        std::string chosen;
+        if (dsPick("##picka_new", dsArrays(), chosen) && !DS.idx.empty()) { DS.idx.back().var = chosen; dirty = true; }
+    }
     if (delIdx >= 0) { DS.idx.erase(DS.idx.begin() + delIdx); dirty = true; }
+    ImGui::EndChild();
     if (delRow >= 0) { DS.rows.erase(DS.rows.begin() + delRow); dirty = true; }
     if (delCol >= 0 && DS.from.size() > 1) { DS.from.erase(DS.from.begin() + delCol); for (auto& r : DS.rows) if (delCol < (int)r.to.size()) r.to.erase(r.to.begin() + delCol); dirty = true; }
     if (dirty) DS.prevText = "\x01";
@@ -3143,7 +3652,10 @@ void projectScreen() {
     ImGui::EndChild();
     ImGui::SameLine();
     ImGui::BeginChild("##pbody", ImVec2(0, bodyH), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    UG.used = false;
     projectContent();
+    ugSync();
+    if (!UG.used) ugLeave();
     ImGui::EndChild();
     projectStatus();
     projectDialogs();
@@ -3190,7 +3702,7 @@ void tabBar() {
 }
 
 bool curModified() { return gTab == 1 ? projModified() : (st.hasSheet && st.sheet.modified); }
-void markSaved() { st.sheet.modified = false; if (gTab == 1) P.modified = false; }
+void markSaved() { if (gTab == 1) { projSheet().modified = false; P.modified = false; } else st.sheet.modified = false; }
 std::string projTitle() {
     if (!P.has) return "";
     return (projModified() ? "* " : "") + (P.path.empty() ? std::string("projet") : plat::fileName(P.path)) + " — projet — XSY Studio";

@@ -66,9 +66,22 @@ struct Segment {
 // insensible à la casse ; wholeWord : seulement des identifiants entiers
 // indices d'un tableau recalculés dans chaque copie : formule de la grille avec INDICE() (indice
 // d'origine) et N() (numéro de la copie), ex. =INDICE()+10*N()
+// paramètres d'une copie : $NOM -> valeur déjà calculée pour cette copie (utilisables dans toutes les formules)
+using CopyParams = std::vector<std::pair<std::string, std::string>>;
+// réglage d'un indice : formule (INDICE(), N(), $…), constante, à la suite (+ N() × étendue), pas (+ N() × pas),
+// inchangé ; IX_DEFAULT (réglage propre d'un indice) = comme le réglage du tableau
+enum IndexMode { IX_FORMULA, IX_CONST, IX_NEXT, IX_STEP, IX_KEEP, IX_DEFAULT };
+struct IndexSpec {
+    int mode = IX_DEFAULT;
+    std::string value;
+};
 struct IndexRule {
     std::string var;        // WCOMM, UNITE.WCOMM, MOTEUR.TAB
-    std::string formula;
+    std::string formula;    // valeur du réglage du tableau (formule, constante ou pas)
+    int mode = IX_FORMULA;
+    std::map<std::string, IndexSpec> per;   // réglage propre d'un indice d'origine (clé : indexKey)
+    // indices littéraux du code d'origine (indexStats) : $MIN, $MAX, $NB, $ETENDUE, $RANG
+    std::vector<long> literals;
 };
 struct Subst {
     std::vector<std::string> from, to;
@@ -77,11 +90,14 @@ struct Subst {
     long n = 1;                             // numéro de la copie
     std::vector<std::string> units;         // noms d'unités (UNITE.VAR)
     std::vector<std::string>* warn = nullptr;   // indices non recalculés
+    CopyParams params;                      // $NOM de cette copie
 };
 std::string substText(const std::string& t, const Subst& s);
 std::string substXml(const std::string& xml, const Subst& s);    // textes et valeurs d'attributs seulement
 std::string seriesNext(const std::string& v, int step);          // ANT01 +1 → ANT02 ; E64A +1 → E64B
 std::vector<std::string> proposeFragments(const std::string& text, size_t max = 6);
+// insère add (complété d'une fin de ligne) avant la ligne line (0 = début) ; au-delà de la fin : à la fin
+std::string insertLines(const std::string& text, int line, const std::string& add);
 
 struct Module {             // configuration matérielle (lecture)
     std::string partNumber, family, version, topo, bus;
@@ -142,7 +158,10 @@ public:
     // ---- unités de programmation
     int addUnit(const std::string& name, const std::string& task, int afterSeg = -1);   // avec une section ST
     bool renameUnit(int header, const std::string& newName, std::string& err);
-    int unitVars(const std::string& unit, const std::string& tag, bool create);         // publicLocalVariables…
+    int unitVars(const std::string& unit, const std::string& tag, bool create);
+    // variables d'une unité sous forme de Document (même grille que la table des variables) ; aller-retour fidèle
+    bool varGroupDoc(int seg, Document& d, std::string& err) const;
+    bool setVarGroupDoc(int seg, const Document& d);                // false si rien n'a changé         // publicLocalVariables…
     void setCode(int seg, int block, const std::string& text);
     bool setLd(int seg, const LdGrid& g);            // remplace le réseau LD de la section
     // remplace le graphe SFC ; les sections d'action / de condition nouvelles prennent le texte de newCode

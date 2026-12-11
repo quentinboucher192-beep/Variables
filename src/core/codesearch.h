@@ -65,11 +65,26 @@ std::vector<CodeHit> searchCode(const Project& p, const std::string& query, cons
 int replaceHits(Project& p, const std::vector<CodeHit>& hits, const std::string& repl, std::string& err);
 
 // formule d'une copie : un texte qui commence par « = » est évalué comme dans la grille
-// (N() = n, INDICE() = index si hasIndex) ; sinon le texte est rendu tel quel
-bool copyFormula(const std::string& cell, long n, std::string& out, std::string& err, long index = 0, bool hasIndex = false);
+// (N() = n, INDICE() = index si hasIndex, $NOM = paramètre) ; sinon le texte est rendu tel quel
+bool copyFormula(const std::string& cell, long n, std::string& out, std::string& err, long index = 0, bool hasIndex = false,
+                 const CopyParams* params = nullptr);
+
+// indices (première dimension) d'un tableau dans un code ST, distincts : littéraux triés, puis calculés
+struct IndexUse {
+    std::string text;       // tel qu'écrit (sans espaces autour)
+    bool literal = false;
+    long value = 0;
+    int count = 0;
+};
+std::vector<IndexUse> arrayIndexUses(const std::string& code, const std::string& var, const std::vector<std::string>& units);
+void indexStats(IndexRule& r, const std::vector<IndexUse>& uses);   // remplit r.literals
+std::string indexKey(const std::string& indexText);                // majuscules, sans espaces
+
+// nouvel indice d'une copie (n = 1, 2…) pour un indice d'origine
+bool newIndex(const IndexRule& r, const std::string& orig, long n, const CopyParams& params, std::string& out, std::string& err);
 
 // recalcule les indices des tableaux désignés par les règles, dans un code ST
 std::string shiftIndices(const std::string& code, const std::vector<IndexRule>& rules, long n, const std::vector<std::string>& units,
-                         std::vector<std::string>* warn);
+                         std::vector<std::string>* warn, const CopyParams& params = CopyParams());
 
 } // namespace xsy
