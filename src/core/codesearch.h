@@ -64,4 +64,12 @@ std::vector<CodeHit> searchCode(const Project& p, const std::string& query, cons
 // (les occurrences doivent venir d'une recherche sur ce même état du projet)
 int replaceHits(Project& p, const std::vector<CodeHit>& hits, const std::string& repl, std::string& err);
 
+// formule d'une copie : un texte qui commence par « = » est évalué comme dans la grille
+// (N() = n, INDICE() = index si hasIndex) ; sinon le texte est rendu tel quel
+bool copyFormula(const std::string& cell, long n, std::string& out, std::string& err, long index = 0, bool hasIndex = false);
+
+// recalcule les indices des tableaux désignés par les règles, dans un code ST
+std::string shiftIndices(const std::string& code, const std::vector<IndexRule>& rules, long n, const std::vector<std::string>& units,
+                         std::vector<std::string>* warn);
+
 } // namespace xsy

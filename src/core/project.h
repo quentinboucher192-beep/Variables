@@ -64,9 +64,19 @@ struct Segment {
 
 // substitution simultanée de fragments (copies de code avec des variables différentes) ;
 // insensible à la casse ; wholeWord : seulement des identifiants entiers
+// indices d'un tableau recalculés dans chaque copie : formule de la grille avec INDICE() (indice
+// d'origine) et N() (numéro de la copie), ex. =INDICE()+10*N()
+struct IndexRule {
+    std::string var;        // WCOMM, UNITE.WCOMM, MOTEUR.TAB
+    std::string formula;
+};
 struct Subst {
     std::vector<std::string> from, to;
     bool wholeWord = false;
+    std::vector<IndexRule> index;           // appliqué avant les fragments
+    long n = 1;                             // numéro de la copie
+    std::vector<std::string> units;         // noms d'unités (UNITE.VAR)
+    std::vector<std::string>* warn = nullptr;   // indices non recalculés
 };
 std::string substText(const std::string& t, const Subst& s);
 std::string substXml(const std::string& xml, const Subst& s);    // textes et valeurs d'attributs seulement
@@ -124,6 +134,8 @@ public:
     // juste après afterSeg si c'est la même unité / tâche
     int copySectionSubst(int seg, const std::string& newName, const std::string& unit, const std::string& task, int afterSeg,
                          const Subst& sb, std::string& err);
+    // déplace une section dans une unité, ou hors unité (unit vide : dans la tâche de son unité) ; à la fin
+    int moveSectionTo(int seg, const std::string& unit, std::string& err);
     void deleteSegment(int seg);
     bool renameSection(int seg, const std::string& newName, std::string& err);
     void moveSection(int seg, int delta);            // ±1 dans l'ordre d'exécution (section ou unité)

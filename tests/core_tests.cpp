@@ -1003,6 +1003,7 @@ static void testProject(const std::string& path) {
         void* buf; size_t sz;
         mz_zip_writer_finalize_heap_archive(&z, &buf, &sz);
         std::string zef((const char*)buf, sz);
+        mz_free(buf);
         mz_zip_writer_end(&z);
         Project q; Document e;
         CHECK(Project::load(zef, q, e, err));
@@ -1371,6 +1372,67 @@ static void testSubst(const std::string& xef, const std::string& zef) {
     }
 }
 
+static void testCopyFormulas(const std::string& zef) {
+    std::string out, err;
+    CHECK(copyFormula("=N()*10", 1, out, err) && out == "10");
+    CHECK(copyFormula("=N()*10", 3, out, err) && out == "30");
+    CHECK(copyFormula("ANT01", 3, out, err) && out == "ANT01");
+    CHECK(copyFormula("=CONCAT(\"ANT\";TEXTE(N()+1;\"00\"))", 1, out, err) && out == "ANT02");
+    CHECK(!copyFormula("=N(", 1, out, err));
+    std::vector<IndexRule> r = {{"TAB", "=INDICE()+10*N()"}};
+    std::vector<std::string> units = {"UNIT_A"}, warn;
+    CHECK_EQ(shiftIndices("X := TAB[30].0 AND TAB[2,4];", r, 2, units, &warn), std::string("X := TAB[50].0 AND TAB[22,4];"));
+    CHECK_EQ(shiftIndices("X := TAB[I];", r, 2, units, &warn), std::string("X := TAB[I + 20];"));
+    CHECK_EQ(shiftIndices("X := UNIT_A.TAB[3]; Y := TABLE[3]; (* TAB[3] *)", r, 1, units, &warn),
+             std::string("X := UNIT_A.TAB[13]; Y := TABLE[3]; (* TAB[3] *)"));
+    CHECK(warn.empty());
+    std::vector<IndexRule> nl = {{"TAB", "=INDICE()*2"}};
+    CHECK_EQ(shiftIndices("X := TAB[3] + TAB[I];", nl, 1, units, &warn), std::string("X := TAB[6] + TAB[I];"));
+    CHECK_EQ(warn.size(), (size_t)1);
+    warn.clear();
+    std::vector<IndexRule> bad = {{"TAB", "=INDICE()+N()=INDICE()"}};
+    CHECK_EQ(shiftIndices("X := TAB[3];", bad, 1, units, &warn), std::string("X := TAB[3];"));
+    CHECK_EQ(warn.size(), (size_t)1);
+    std::vector<IndexRule> mb = {{"M.T", "=INDICE()-1"}};
+    CHECK_EQ(shiftIndices("M.T[5] := M.U[5];", mb, 1, units, nullptr), std::string("M.T[4] := M.U[5];"));
+    Subst sb;
+    sb.from = {"ANT01"};
+    sb.to = {"ANT02"};
+    sb.index = r;
+    sb.n = 1;
+    CHECK_EQ(substText("ANT01 := TAB[1];", sb), std::string("ANT02 := TAB[11];"));
+    CHECK_EQ(substXml("<contact variableName=\"TAB[1]\"/><STSource>TAB[2]</STSource>", sb),
+             std::string("<contact variableName=\"TAB[11]\"/><STSource>TAB[12]</STSource>"));
+
+    // déplacer une section dans / hors d'une unité
+    std::string text = readAll(zef);
+    Project p; Document d;
+    if (text.empty() || !Project::load(text, p, d, err)) return;
+    auto us = p.units();
+    CHECK(us.size() >= 2);
+    std::string ua = p.segs[us[0]].name, ub = p.segs[us[1]].name;
+    auto sa = p.unitSections(ua);
+    CHECK(!sa.empty());
+    std::string name = p.segs[sa[0]].name;
+    size_t nb = p.unitSections(ub).size();
+    int m = p.moveSectionTo(sa[0], "", err);
+    CHECK(m >= 0);
+    CHECK(p.segs[m].unit.empty());
+    CHECK(p.segs[m].raw.find("task=\"MAST\"") != std::string::npos);
+    m = p.moveSectionTo(m, ub, err);
+    CHECK(m >= 0 && p.segs[m].unit == ub);
+    CHECK(p.segs[m].raw.find(" task=") == std::string::npos);
+    CHECK_EQ(p.unitSections(ub).size(), nb + 1);
+    CHECK(p.moveSectionTo(m, "PAS_UNE_UNITE", err) < 0);
+    out = p.saveXef(d);
+    Project q; Document f;
+    CHECK(Project::load(out, q, f, err));
+    CHECK(q.find("section", name, ub) >= 0);
+    CHECK(q.find("section", name, ua) < 0);
+    CHECK_EQ(q.unitSections(ub).size(), nb + 1);
+    CHECK(q.saveXef(f) == out);
+}
+
 int main(int argc, char** argv) {
     std::string path = argc > 1 ? argv[1] : "tests/fixtures/variables.XSY";
     testRoundtripSmall();
@@ -1397,6 +1459,7 @@ int main(int argc, char** argv) {
     testSfc(argc > 2 ? argv[2] : "tests/fixtures/projet.XEF");
     testUnits(argc > 3 ? argv[3] : "tests/fixtures/unites.ZEF");
     testSubst(argc > 2 ? argv[2] : "tests/fixtures/projet.XEF", argc > 3 ? argv[3] : "tests/fixtures/unites.ZEF");
+    testCopyFormulas(argc > 3 ? argv[3] : "tests/fixtures/unites.ZEF");
     testCodeSearch(argc > 2 ? argv[2] : "tests/fixtures/projet.XEF", argc > 3 ? argv[3] : "tests/fixtures/unites.ZEF");
     std::printf("%d vérifications réussies, %d échec(s)\n", g_ok, g_fail);
     return g_fail ? 1 : 0;

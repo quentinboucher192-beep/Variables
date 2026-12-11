@@ -1,5 +1,6 @@
 #include "codesearch.h"
 #include "ladder.h"
+#include "formula.h"
 #include "types.h"
 #include <algorithm>
 #include <cctype>
@@ -308,6 +309,98 @@ int replaceHits(Project& p, const std::vector<CodeHit>& hits, const std::string&
         if (done && p.setLd(si, g)) n += done;
     }
     return n;
+}
+
+// ------------------------------------------------------------------ formules des copies
+
+bool copyFormula(const std::string& cell, long n, std::string& out, std::string& err, long index, bool hasIndex) {
+    std::string f = trim(cell);
+    if (f.empty() || f[0] != '=') { out = cell; return true; }
+    FormulaHost h;
+    h.resolveA1 = [](long, int, CellRef&) { return false; };
+    h.resolvePath = [](const std::string&, int, CellRef&) { return false; };
+    h.rowNumberOf = [](const CellRef&) { return 0L; };
+    h.colIndexOf = [](const CellRef&) { return 0; };
+    h.pathTextOf = [](const CellRef&) { return std::string(); };
+    h.valueOf = [](const CellRef&) { return Value(); };
+    h.range = [](const CellRef&, const CellRef&) { return std::vector<CellRef>(); };
+    std::string internal;
+    if (!formulaToInternal(f, h, internal, err)) return false;
+    EvalContext ctx;
+    ctx.n = n;
+    ctx.index = index;
+    ctx.hasIndex = hasIndex;
+    ctx.rowNumber = n;
+    Value v = formulaEval(internal, h, ctx);
+    if (v.kind == Value::Err) { err = v.str; return false; }
+    out = v.toString();
+    return true;
+}
+
+static bool intLiteral(const std::string& s, long& v) {
+    std::string t = trim(s);
+    if (t.empty()) return false;
+    size_t i = (t[0] == '-' || t[0] == '+') ? 1 : 0;
+    if (i >= t.size()) return false;
+    for (size_t k = i; k < t.size(); ++k) if (!std::isdigit((unsigned char)t[k])) return false;
+    v = std::atol(t.c_str());
+    return true;
+}
+
+std::string shiftIndices(const std::string& code, const std::vector<IndexRule>& rules, long n, const std::vector<std::string>& units,
+                         std::vector<std::string>* warn) {
+    if (rules.empty()) return code;
+    struct Rep { size_t a, b; std::string t; };
+    std::vector<Rep> reps;
+    std::vector<PathQuery> qs;
+    for (auto& r : rules) qs.push_back(parsePathQuery(r.var));
+    auto note = [&](const std::string& w) { if (warn && std::find(warn->begin(), warn->end(), w) == warn->end()) warn->push_back(w); };
+    for (auto& p : stPaths(code)) {
+        for (size_t ri = 0; ri < rules.size(); ++ri) {
+            size_t f, c;
+            if (!qs[ri].valid() || !matchPath(p, qs[ri], units, f, c)) continue;
+            if (f + c >= p.comps.size() || p.comps[f + c].text[0] != '[') continue;
+            const PathComp& ix = p.comps[f + c];
+            size_t a = ix.pos + 1, b = ix.pos + ix.len - 1;
+            std::string inner = code.substr(a, b - a);
+            // plusieurs dimensions : la première seulement
+            int d = 0;
+            size_t comma = std::string::npos;
+            for (size_t k = 0; k < inner.size(); ++k) {
+                if (inner[k] == '[' || inner[k] == '(') ++d;
+                else if (inner[k] == ']' || inner[k] == ')') --d;
+                else if (inner[k] == ',' && d == 0) { comma = k; break; }
+            }
+            std::string first = comma == std::string::npos ? inner : inner.substr(0, comma);
+            long i0;
+            std::string out, e;
+            if (intLiteral(first, i0)) {
+                long chk;
+                if (!copyFormula(rules[ri].formula, n, out, e, i0, true)) { note(rules[ri].var + " : formule " + rules[ri].formula + " : " + e); break; }
+                if (!intLiteral(out, chk)) { note(rules[ri].var + " : la formule " + rules[ri].formula + " ne donne pas un entier (" + out + ")"); break; }
+            } else {
+                // indice calculé : seulement si la formule ajoute une constante (INDICE() + k)
+                std::string o0, o1;
+                long v0, v1;
+                if (!copyFormula(rules[ri].formula, n, o0, e, 0, true) || !copyFormula(rules[ri].formula, n, o1, e, 1, true) || !intLiteral(o0, v0) ||
+                    !intLiteral(o1, v1) || v1 - v0 != 1) {
+                    note(p.text() + " : indice calculé, laissé tel quel");
+                    break;
+                }
+                std::string t = trim(first);
+                out = v0 == 0 ? first : t + (v0 > 0 ? " + " : " - ") + std::to_string(v0 > 0 ? v0 : -v0);
+            }
+            reps.push_back({a, a + first.size(), out});
+            break;
+        }
+    }
+    // pas de chevauchement (indice dans un indice) : le premier gagne
+    std::sort(reps.begin(), reps.end(), [](const Rep& x, const Rep& y) { return x.a < y.a; });
+    std::vector<Rep> keep;
+    for (auto& r : reps) if (keep.empty() || r.a >= keep.back().b) keep.push_back(r);
+    std::string o = code;
+    for (auto it = keep.rbegin(); it != keep.rend(); ++it) o.replace(it->a, it->b - it->a, it->t);
+    return o;
 }
 
 } // namespace xsy

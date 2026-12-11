@@ -1773,6 +1773,29 @@ void sectionCtx(int i) {
     if (menuItem("Renommer…")) { selectSeg(i); askName(ProjUI::A_RENAME, s.name); }
     if (menuItem("Dupliquer…", nullptr, false, s.lang != Lang::SFC)) { selectSeg(i); askName(ProjUI::A_DUP, suggestName(s.name + "_COPIE", s.unit)); }
     if (menuItem("Copies avec substitution…")) { selectSeg(i); openDupSubst(0, i, ""); }
+    bool moved = false;
+    if (ImGui::BeginMenu("Déplacer vers")) {
+        std::vector<std::string> dests = {""};
+        for (int h : P.p.units()) dests.push_back(P.p.segs[h].name);
+        for (auto& u : dests) {
+            if (iequals(u, s.unit)) continue;
+            if (menuItem(u.empty() ? "(hors unité, programme de la tâche)" : ("l'unité " + u).c_str())) {
+                Project before = P.p;
+                std::string name = s.name, err;
+                projSnapshot("Déplacer " + name);
+                int n = P.p.moveSectionTo(i, u, err);
+                if (n < 0) { P.p = before; P.undo.pop_back(); P.undoLbl.pop_back(); toast("Déplacement impossible : " + err, true); }
+                else {
+                    selectSeg(n);
+                    toast(name + " déplacée " + (u.empty() ? "hors unité" : "dans " + u) + " · vérifiez les variables privées utilisées");
+                }
+                moved = true;
+                break;
+            }
+        }
+        ImGui::EndMenu();
+    }
+    if (moved) return;   // la section a changé de place : s n'est plus valable
     if (menuItem("Monter (exécutée plus tôt)")) { projSnapshot("Monter " + s.name); P.p.moveSection(i, -1); }
     if (menuItem("Descendre (exécutée plus tard)")) { projSnapshot("Descendre " + s.name); P.p.moveSection(i, +1); }
     ImGui::Separator();
@@ -2501,6 +2524,7 @@ struct DupSubState {
     struct Row { std::vector<std::string> to; std::string name, unit, target; };   // target : « unité/section » (mode 1)
     std::vector<Row> rows;
     bool whole = false;
+    std::vector<IndexRule> idx;            // indices de tableaux recalculés par formule
     int sel = 0;
     std::string err;
     // aperçu
@@ -2529,20 +2553,41 @@ std::string dsSourceText() {     // texte où chercher les fragments
     return t;
 }
 
-Subst dsSubst(const DupSubState::Row& r) {
+// valeur d'une cellule : texte tel quel, ou formule (=…) avec N() = numéro de la copie
+std::string dsCell(const std::string& v, size_t k, std::string* err = nullptr) {
+    std::string out, e;
+    if (!copyFormula(v, (long)k + 1, out, e)) {
+        if (err && err->empty()) *err = "formule " + v + " : " + e;
+        return v;
+    }
+    return out;
+}
+
+std::vector<std::string> dsUnitNames() {
+    std::vector<std::string> u;
+    for (int h : P.p.units()) u.push_back(P.p.segs[h].name);
+    return u;
+}
+
+Subst dsSubst(size_t k, std::string* err = nullptr, std::vector<std::string>* warn = nullptr) {
+    const auto& r = DS.rows[k];
     Subst sb;
     sb.from = DS.from;
-    sb.to = r.to;
     sb.to.resize(sb.from.size());
+    for (size_t c = 0; c < sb.from.size(); ++c) sb.to[c] = dsCell(c < r.to.size() ? r.to[c] : std::string(), k, err);
     sb.wholeWord = DS.whole;
+    for (auto& x : DS.idx) if (!trim(x.var).empty() && !trim(x.formula).empty()) sb.index.push_back(x);
+    sb.n = (long)k + 1;
+    sb.units = dsUnitNames();
+    sb.warn = warn;
     return sb;
 }
 
 std::string dsName(size_t k) {   // nom de la nouvelle section (mode 0 / 2)
     const auto& r = DS.rows[k];
-    if (!trim(r.name).empty()) return trim(r.name);
+    if (!trim(r.name).empty()) return dsCell(trim(r.name), k);
     if (DS.mode == 0) {
-        std::string n = substText(DS.srcName, dsSubst(r));
+        std::string n = substText(DS.srcName, dsSubst(k));
         return iequals(n, DS.srcName) && iequals(r.unit, DS.srcUnit) ? n + "_" + std::to_string(k + 2) : n;
     }
     std::string base = "NOUVELLE_SECTION";
@@ -2550,8 +2595,78 @@ std::string dsName(size_t k) {   // nom de la nouvelle section (mode 0 / 2)
     return base;
 }
 
+// ---- listes avec recherche (variables du code source)
+std::string dsPickFilter;
+
+// noms du code source : variables, chemins (sans indices), morceaux numérotés ; avec le nombre d'emplois
+std::vector<std::pair<std::string, int>> dsNames() {
+    std::map<std::string, std::pair<std::string, int>> m;
+    auto add = [&](const std::string& n) { auto& e = m[toUpper(n)]; if (e.first.empty()) e.first = n; e.second++; };
+    std::string t = dsSourceText();
+    for (auto& p : stPaths(t)) {
+        std::string chain;
+        for (auto& c : p.comps) {
+            if (c.text[0] == '[') break;
+            chain += c.text;
+            add(chain);
+        }
+    }
+    for (auto& f : proposeFragments(t, 60)) add(f);
+    std::vector<std::pair<std::string, int>> v;
+    for (auto& [k, e] : m) v.push_back(e);
+    std::stable_sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    return v;
+}
+
+// tableaux du code source : ce qui précède un indice (WCOMM, UNITE.WCOMM, MOTEUR.TAB)
+std::vector<std::pair<std::string, int>> dsArrays() {
+    std::map<std::string, std::pair<std::string, int>> m;
+    for (auto& p : stPaths(dsSourceText())) {
+        std::string chain;
+        for (auto& c : p.comps) {
+            if (c.text[0] == '[') {
+                auto& e = m[toUpper(chain)];
+                if (e.first.empty()) e.first = chain;
+                e.second++;
+                break;
+            }
+            chain += c.text;
+        }
+    }
+    std::vector<std::pair<std::string, int>> v;
+    for (auto& [k, e] : m) v.push_back(e);
+    std::stable_sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    return v;
+}
+
+// popup : champ de recherche + liste ; true quand un élément est choisi
+bool dsPick(const char* id, const std::vector<std::pair<std::string, int>>& items, std::string& chosen) {
+    bool r = false;
+    ImGui::SetNextWindowSizeConstraints(ImVec2(320 * S, 0), ImVec2(520 * S, 420 * S));
+    if (ImGui::BeginPopup(id)) {
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+        ImGui::SetNextItemWidth(-1);
+        bool enter = ImGui::InputTextWithHint("##flt", "rechercher…", &dsPickFilter, ImGuiInputTextFlags_EnterReturnsTrue);
+        std::string fu = toUpper(dsPickFilter);
+        ImGui::BeginChild("##pl", ImVec2(0, 320 * S));
+        int shown = 0;
+        for (auto& [n, cnt] : items) {
+            if (!fu.empty() && toUpper(n).find(fu) == std::string::npos) continue;
+            ++shown;
+            if (ImGui::Selectable((n + "   (" + std::to_string(cnt) + ")##" + std::to_string(shown)).c_str()) || (enter && shown == 1)) { chosen = n; r = true; ImGui::CloseCurrentPopup(); break; }
+        }
+        if (!shown && !dsPickFilter.empty()) {
+            if (ImGui::Selectable(("Utiliser « " + dsPickFilter + " »").c_str()) || enter) { chosen = dsPickFilter; r = true; ImGui::CloseCurrentPopup(); }
+        }
+        ImGui::EndChild();
+        ImGui::EndPopup();
+    }
+    return r;
+}
+
 void openDupSubst(int mode, int seg, const std::string& text) {
     commitEditors();
+    DS.idx.clear();
     DS.open = true;
     DS.focus = true;
     DS.mode = mode;
@@ -2618,7 +2733,9 @@ void dsApply() {
     std::string prevName, prevUnit;
     for (size_t k = 0; k < DS.rows.size() && err.empty(); ++k) {
         const auto& r = DS.rows[k];
-        Subst sb = dsSubst(r);
+        std::string fe;
+        Subst sb = dsSubst(k, &fe);
+        if (!fe.empty()) { err = "copie " + std::to_string(k + 1) + " : " + fe; break; }
         std::string e;
         if (DS.mode == 0) {
             int src = dsSource();
@@ -2820,8 +2937,13 @@ void dupSubstWindow() {
         for (size_t c = 0; c < DS.from.size(); ++c) {
             ImGui::TableNextColumn();
             ImGui::PushID((int)c + 10000);
-            ImGui::SetNextItemWidth(-26 * S);
+            ImGui::SetNextItemWidth(-48 * S);
             if (ImGui::InputText("##f", &DS.from[c])) dirty = true;
+            ImGui::SameLine(0, 2 * S);
+            if (ImGui::SmallButton("…")) { ImGui::OpenPopup("##pickf"); dsPickFilter.clear(); }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Choisir une variable ou un morceau de nom du code source (avec recherche)");
+            std::string chosen;
+            if (dsPick("##pickf", dsNames(), chosen)) { DS.from[c] = chosen; dirty = true; }
             ImGui::SameLine(0, 2 * S);
             if (ImGui::SmallButton("×")) delCol = (int)c;
             ImGui::PopID();
@@ -2853,10 +2975,15 @@ void dupSubstWindow() {
                     shown = sl == 0 ? r.target.substr(1) : r.target.substr(0, sl) + " › " + r.target.substr(sl + 1);
                 }
                 if (ImGui::BeginCombo("##tg", shown.c_str(), ImGuiComboFlags_HeightLarge)) {
+                    if (ImGui::IsWindowAppearing()) { dsPickFilter.clear(); ImGui::SetKeyboardFocusHere(); }
+                    ImGui::SetNextItemWidth(-1);
+                    ImGui::InputTextWithHint("##tgf", "rechercher une section…", &dsPickFilter);
+                    std::string fu = toUpper(dsPickFilter);
                     for (int i : stSecs) {
                         const Segment& s = P.p.segs[i];
                         std::string key = s.unit + "/" + s.name;
                         std::string l = (s.unit.empty() ? "" : s.unit + " › ") + s.name;
+                        if (!fu.empty() && toUpper(l).find(fu) == std::string::npos) continue;
                         if (ImGui::Selectable((l + "##" + std::to_string(i)).c_str(), key == r.target)) { r.target = key; dirty = true; }
                     }
                     ImGui::EndCombo();
@@ -2881,10 +3008,14 @@ void dupSubstWindow() {
                 else if (seen[toUpper(r.unit + "/" + nm)] > 1) { state = "nom en double"; bad = true; }
                 else state = "nouvelle section";
             }
+            std::string fe;
+            dsSubst(k, &fe);
+            if (!fe.empty()) { state = fe; bad = true; }
             for (size_t c = 0; c < DS.from.size(); ++c) {
                 ImGui::TableNextColumn();
                 ImGui::SetNextItemWidth(-1);
                 if (ImGui::InputText(("##t" + std::to_string(c)).c_str(), &r.to[c])) dirty = true;
+                if (!r.to[c].empty() && r.to[c][0] == '=' && ImGui::IsItemHovered()) ImGui::SetTooltip("= %s", dsCell(r.to[c], k).c_str());
             }
             ImGui::PopFont();
             ImGui::TableNextColumn();
@@ -2893,6 +3024,32 @@ void dupSubstWindow() {
         }
         ImGui::EndTable();
     }
+    // ---- indices de tableaux
+    textDim("Indices de tableaux : INDICE() = indice d'origine, N() = numéro de la copie (1, 2…). Ex. WCOMM[30] avec =INDICE()+10*N() → WCOMM[40], WCOMM[50]…");
+    int delIdx = -1;
+    for (size_t x = 0; x < DS.idx.size(); ++x) {
+        ImGui::PushID((int)x + 20000);
+        auto& rule = DS.idx[x];
+        ImGui::PushFont(fMono);
+        if (btn((rule.var.empty() ? std::string("(choisir le tableau)") : rule.var).c_str(), false, ImVec2(240 * S, 0))) { ImGui::OpenPopup("##picka"); dsPickFilter.clear(); }
+        std::string chosen;
+        if (dsPick("##picka", dsArrays(), chosen)) { rule.var = chosen; dirty = true; }
+        ImGui::SameLine();
+        ImGui::TextUnformatted("[ … ] →");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(260 * S);
+        if (ImGui::InputTextWithHint("##if", "=INDICE()+10*N()", &rule.formula)) dirty = true;
+        ImGui::PopFont();
+        ImGui::SameLine();
+        if (ImGui::SmallButton("×")) delIdx = (int)x;
+        ImGui::PopID();
+    }
+    if (btn("+ Indices d'un tableau…")) {
+        DS.idx.push_back({"", "=INDICE()+N()"});
+        dirty = true;
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Recalcule les indices d'un tableau dans chaque copie (formule comme dans la grille)");
+    if (delIdx >= 0) { DS.idx.erase(DS.idx.begin() + delIdx); dirty = true; }
     if (delRow >= 0) { DS.rows.erase(DS.rows.begin() + delRow); dirty = true; }
     if (delCol >= 0 && DS.from.size() > 1) { DS.from.erase(DS.from.begin() + delCol); for (auto& r : DS.rows) if (delCol < (int)r.to.size()) r.to.erase(r.to.begin() + delCol); dirty = true; }
     if (dirty) DS.prevText = "\x01";
@@ -2905,9 +3062,10 @@ void dupSubstWindow() {
     float bottom = ImGui::GetFrameHeight() + 14 * S + (DS.err.empty() ? 0 : ImGui::GetTextLineHeightWithSpacing());
     std::string result;
     std::string targetUnit;
+    std::vector<std::string> idxWarn;
     if (!DS.rows.empty()) {
         const auto& r = DS.rows[DS.sel];
-        Subst sb = dsSubst(r);
+        Subst sb = dsSubst(DS.sel, nullptr, &idxWarn);
         if (DS.mode == 0 && src >= 0) {
             const Segment& s = P.p.segs[src];
             if (!s.code.empty()) result = substText(s.code[0].text, sb);
@@ -2926,6 +3084,7 @@ void dupSubstWindow() {
         }
     }
     std::string key = result + "\x02" + targetUnit;
+    for (auto& w : idxWarn) key += "\x03" + w;
     if (key != DS.prevText) {
         DS.prevText = key;
         if (!DS.prev) {
@@ -2940,6 +3099,7 @@ void dupSubstWindow() {
         std::string before = DS.mode == 0 ? dsSourceText() : DS.text;
         auto unkSrc = unknownRoots(before, DS.mode == 0 ? DS.srcUnit : targetUnit);
         for (auto& u : unknownRoots(result, targetUnit)) if (!unkSrc.count(u)) DS.warn.push_back(u);
+        for (auto& w : idxWarn) DS.warn.push_back(w);
     }
     float warnW = 280 * S;
     ImGui::BeginChild("##dsprev", ImVec2(ImGui::GetContentRegionAvail().x - warnW - 8 * S, -bottom), ImGuiChildFlags_Borders);

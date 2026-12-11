@@ -10,6 +10,7 @@
 #include "miniz.h"
 #include "types.h"
 #include "xml.h"
+#include "codesearch.h"
 
 namespace xsy {
 
@@ -214,6 +215,7 @@ static bool zipAll(const std::vector<ZipEntry>& in, std::string& out, std::strin
     size_t sz = 0;
     if (!mz_zip_writer_finalize_heap_archive(&z, &buf, &sz)) { mz_zip_writer_end(&z); err = "finalisation ZIP impossible"; return false; }
     out.assign((const char*)buf, sz);
+    mz_free(buf);   // le tampon final appartient à l'appelant
     mz_zip_writer_end(&z);
     return true;
 }
@@ -1098,7 +1100,9 @@ static std::string substImpl(const std::string& t, const Subst& sb, bool xmlText
     return o;
 }
 
-std::string substText(const std::string& t, const Subst& s) { return substImpl(t, s, false); }
+std::string substText(const std::string& t, const Subst& s) {
+    return substImpl(s.index.empty() ? t : shiftIndices(t, s.index, s.n, s.units, s.warn), s, false);
+}
 
 std::string substXml(const std::string& x, const Subst& sb) {
     std::string o;
@@ -1108,7 +1112,9 @@ std::string substXml(const std::string& x, const Subst& sb) {
         if (x[i] != '<') {
             size_t e = x.find('<', i);
             if (e == std::string::npos) e = x.size();
-            o += substImpl(x.substr(i, e - i), sb, true);
+            std::string chunk = x.substr(i, e - i);
+            if (!sb.index.empty()) chunk = shiftIndices(chunk, sb.index, sb.n, sb.units, sb.warn);
+            o += substImpl(chunk, sb, true);
             i = e;
             continue;
         }
@@ -1127,7 +1133,9 @@ std::string substXml(const std::string& x, const Subst& sb) {
                 size_t z = x.find(c, j + 1);
                 if (z == std::string::npos || z > e) z = e;
                 o += c;
-                o += substImpl(x.substr(j + 1, z - j - 1), sb, true);
+                std::string val = x.substr(j + 1, z - j - 1);
+                if (!sb.index.empty()) val = shiftIndices(val, sb.index, sb.n, sb.units, sb.warn);
+                o += substImpl(val, sb, true);
                 if (z < x.size()) o += x[z];
                 j = z + 1;
                 continue;
@@ -1193,6 +1201,35 @@ std::vector<std::string> proposeFragments(const std::string& text, size_t max) {
     std::vector<std::string> r;
     for (auto& [k, n] : v) { if (r.size() >= max) break; r.push_back(spelled[k]); }
     return r;
+}
+
+int Project::moveSectionTo(int seg, const std::string& unit, std::string& err) {
+    if (seg < 0 || seg >= (int)segs.size() || !segs[seg].isSection()) { err = "pas une section"; return -1; }
+    if (iequals(segs[seg].unit, unit)) return seg;
+    if (!unit.empty() && unitHeader(unit) < 0) { err = "unité inconnue : " + unit; return -1; }
+    Segment s = segs[seg];
+    if (nameTaken(s.name, unit) && find("section", s.name, unit) >= 0) {
+        err = "une section " + s.name + " existe déjà " + (unit.empty() ? std::string("hors unité") : "dans " + unit);
+        return -1;
+    }
+    std::string task = unit.empty() ? taskOf(s) : std::string();
+    if (unit.empty() && task.empty()) task = tasks()[0];
+    segs.erase(segs.begin() + seg);
+    if (unit.empty()) setTagAttr(s.raw, "identProgram", "task", task);
+    else {
+        static const std::regex taskAttr("(<identProgram\\b[^>]*?) task=\"[^\"]*\"");
+        s.raw = std::regex_replace(s.raw, taskAttr, "$1", std::regex_constants::format_first_only);
+    }
+    s.unit = unit;
+    s.task = task;
+    s.lead = eol + ind(depth(s));
+    s.order = 1000000;
+    s.dirty = true;
+    int pos = unit.empty() ? blockEndPos() : unitEnd(unitHeader(unit));
+    segs.insert(segs.begin() + pos, s);
+    renumber();
+    logicDirty = true;
+    return find("section", s.name, unit);
 }
 
 int Project::copySectionSubst(int seg, const std::string& newName, const std::string& unit, const std::string& task0, int afterSeg, const Subst& sb, std::string& err) {
