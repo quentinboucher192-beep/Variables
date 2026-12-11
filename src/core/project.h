@@ -83,6 +83,11 @@ struct IndexRule {
     // indices littéraux du code d'origine (indexStats) : $MIN, $MAX, $NB, $ETENDUE, $RANG
     std::vector<long> literals;
 };
+// remplacement brut : texte exact (sensible à la casse) ou expression régulière, appliqué en dernier
+struct RawRepl {
+    std::string find, to;
+    bool regex = false;
+};
 struct Subst {
     std::vector<std::string> from, to;
     bool wholeWord = false;
@@ -91,13 +96,20 @@ struct Subst {
     std::vector<std::string> units;         // noms d'unités (UNITE.VAR)
     std::vector<std::string>* warn = nullptr;   // indices non recalculés
     CopyParams params;                      // $NOM de cette copie
+    std::vector<RawRepl> raw;               // remplacements bruts de cette copie (après les fragments)
 };
+// applique les remplacements bruts ; err reçoit la première expression régulière invalide
+std::string rawReplace(const std::string& t, const std::vector<RawRepl>& r, std::string* err = nullptr);
+// « 1,3-5 » : la copie n est-elle dans la liste ? (vide = toutes)
+bool copyInList(const std::string& spec, long n, std::string* err = nullptr);
 std::string substText(const std::string& t, const Subst& s);
 std::string substXml(const std::string& xml, const Subst& s);    // textes et valeurs d'attributs seulement
 std::string seriesNext(const std::string& v, int step);          // ANT01 +1 → ANT02 ; E64A +1 → E64B
 std::vector<std::string> proposeFragments(const std::string& text, size_t max = 6);
 // insère add (complété d'une fin de ligne) avant la ligne line (0 = début) ; au-delà de la fin : à la fin
 std::string insertLines(const std::string& text, int line, const std::string& add);
+// plusieurs insertions (ligne d'origine, texte) en une fois : chaque ligne se rapporte au texte d'origine
+std::string insertLinesAt(const std::string& text, std::vector<std::pair<int, std::string>> ins);
 
 struct Module {             // configuration matérielle (lecture)
     std::string partNumber, family, version, topo, bus;

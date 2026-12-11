@@ -7,6 +7,7 @@
 #include "TextEditor.h"
 
 #include "imgui.h"
+#include "imgui_internal.h"
 
 // TODO
 // - multiline comments vs single-line: latter is blocking start of a ML
@@ -322,7 +323,8 @@ void TextEditor::AddUndo(UndoRecord& aValue)
 
 TextEditor::Coordinates TextEditor::ScreenPosToCoordinates(const ImVec2& aPosition) const
 {
-	ImVec2 origin = ImGui::GetCursorScreenPos();
+	// hors du rendu (appel depuis l'application) : origine mémorisée au dernier rendu
+	ImVec2 origin = mWithinRender ? ImGui::GetCursorScreenPos() : mLastOrigin;
 	ImVec2 local(aPosition.x - origin.x, aPosition.y - origin.y);
 
 	int lineNo = std::max(0, (int)floor(local.y / mCharAdvance.y));
@@ -877,6 +879,7 @@ void TextEditor::Render()
 	}
 
 	ImVec2 cursorScreenPos = ImGui::GetCursorScreenPos();
+	mLastOrigin = cursorScreenPos;
 	auto scrollX = ImGui::GetScrollX();
 	auto scrollY = ImGui::GetScrollY();
 
@@ -903,6 +906,17 @@ void TextEditor::Render()
 			auto columnNo = 0;
 			Coordinates lineStartCoord(lineNo, 0);
 			Coordinates lineEndCoord(lineNo, GetLineMaxColumn(lineNo));
+
+			// Lignes marquées (paquets)
+			for (auto& mk : mMarked)
+				if (lineNo >= mk.first && lineNo <= mk.second)
+				{
+					ImVec2 ms(lineStartScreenPos.x + scrollX, lineStartScreenPos.y);
+					ImVec2 me(ms.x + contentSize.x + scrollX, ms.y + mCharAdvance.y);
+					drawList->AddRectFilled(ms, me, mMarkedColor);
+					drawList->AddRectFilled(ImVec2(ms.x, ms.y), ImVec2(ms.x + 3.0f, me.y), mMarkedColor | IM_COL32_A_MASK);
+					break;
+				}
 
 			// Draw selection for the current line
 			float sstart = -1.0f;
@@ -1128,6 +1142,25 @@ void TextEditor::Render(const char* aTitle, const ImVec2& aSize, bool aBorder)
 	if (!mIgnoreImGuiChild)
 		ImGui::BeginChild(aTitle, aSize, aBorder, ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_AlwaysHorizontalScrollbar | ImGuiWindowFlags_NoMove);
 
+	if (mZoomable)
+	{
+		ImGuiIO& io = ImGui::GetIO();
+		if (io.KeyCtrl && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows))
+		{
+			// Ctrl + molette : zoom, sans faire défiler
+			ImGui::SetKeyOwner(ImGuiKey_MouseWheelY, ImGui::GetCurrentWindow()->ID);
+			if (io.MouseWheel > 0.0f) SetZoom(mZoom * 1.1f);
+			else if (io.MouseWheel < 0.0f) SetZoom(mZoom / 1.1f);
+		}
+		if (io.KeyCtrl && ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows))
+		{
+			if (ImGui::IsKeyPressed(ImGuiKey_0, false) || ImGui::IsKeyPressed(ImGuiKey_Keypad0, false)) SetZoom(1.0f);
+			if (ImGui::IsKeyPressed(ImGuiKey_KeypadAdd) || ImGui::IsKeyPressed(ImGuiKey_Equal)) SetZoom(mZoom * 1.1f);
+			if (ImGui::IsKeyPressed(ImGuiKey_KeypadSubtract) || ImGui::IsKeyPressed(ImGuiKey_Minus)) SetZoom(mZoom / 1.1f);
+		}
+	}
+	ImGui::SetWindowFontScale(mZoom);
+
 	if (mHandleKeyboardInputs)
 	{
 		HandleKeyboardInputs();
@@ -1143,6 +1176,7 @@ void TextEditor::Render(const char* aTitle, const ImVec2& aSize, bool aBorder)
 	if (mHandleKeyboardInputs)
 		ImGui::PopItemFlag();
 
+	ImGui::SetWindowFontScale(1.0f);
 	if (!mIgnoreImGuiChild)
 		ImGui::EndChild();
 

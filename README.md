@@ -171,7 +171,12 @@ Deux onglets : **Variables (XSY)** et **Projet (XEF / ZEF)**. Ouvrir un `.XEF` o
   avec recherche ; formules dans les cases (`=CONCAT("ANT";TEXTE(N()+1;"00"))`, `N()` = numéro de la copie) ;
   paramètres `$NOM` réutilisables ; indices de tableaux : liste des indices d'origine, réglage par tableau ou par
   indice (à la suite, pas, constante, formule `=INDICE()+10*N()`, inchangé). Insertion à la fin, au début, à une
-  ligne donnée, juste avant / après la sélection. Clic droit dans le code ST, les schémas LD et les Grafcet.
+  ligne donnée, juste après la sélection ou aux mêmes lignes. **Paquets** : Ctrl + glisser (ou Ctrl + clic) marque
+  plusieurs blocs de lignes, copiés ensemble, juste après chaque paquet, aux mêmes lignes ou à la fin.
+  **Remplacements bruts** : texte exact (ou regex) remplacé en dernier dans toutes les copies ou certaines (`2`, `1,3-5`).
+  Clic droit dans le code ST, les schémas LD et les Grafcet.
+- **Zoom** : Ctrl + molette dans le code, les aperçus, les schémas LD et les Grafcet (Ctrl+0 = 100 %). Sous une
+  fenêtre ouverte, le reste devient un peu transparent, selon le nombre de fenêtres empilées.
 - **Vue XML (expert)** pour tout élément ; annuler / rétablir sur toutes les opérations.
 - **Export** `.XEF` ou `.ZEF` selon l'extension ; ce qui n'est pas modifié est réécrit à l'octet près.
 

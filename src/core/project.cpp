@@ -1148,8 +1148,57 @@ static std::string substImpl(const std::string& t, const Subst& sb, bool xmlText
     return o;
 }
 
+std::string rawReplace(const std::string& t, const std::vector<RawRepl>& rr, std::string* err) {
+    std::string o = t;
+    for (auto& r : rr) {
+        if (r.find.empty()) continue;
+        if (r.regex) {
+            try {
+                o = std::regex_replace(o, std::regex(r.find), r.to);
+            } catch (const std::regex_error&) {
+                if (err && err->empty()) *err = "expression régulière invalide : " + r.find;
+            }
+            continue;
+        }
+        std::string n;
+        n.reserve(o.size());
+        size_t i = 0;
+        for (size_t f; (f = o.find(r.find, i)) != std::string::npos; i = f + r.find.size()) n.append(o, i, f - i).append(r.to);
+        n.append(o, i, std::string::npos);
+        o.swap(n);
+    }
+    return o;
+}
+
+bool copyInList(const std::string& spec, long n, std::string* err) {
+    bool any = false, in = false;
+    size_t i = 0;
+    while (i <= spec.size()) {
+        size_t e = spec.find_first_of(",;", i);
+        if (e == std::string::npos) e = spec.size();
+        std::string p = spec.substr(i, e - i);
+        p.erase(std::remove_if(p.begin(), p.end(), [](unsigned char c) { return std::isspace(c); }), p.end());
+        i = e + 1;
+        if (p.empty()) continue;
+        any = true;
+        size_t d = p.find('-', 1);
+        char* end = nullptr;
+        long a = std::strtol(p.c_str(), &end, 10), b = a;
+        bool ok = end && end != p.c_str() && (d == std::string::npos ? *end == 0 : end == p.c_str() + d);
+        if (ok && d != std::string::npos) {
+            const char* q = p.c_str() + d + 1;
+            b = std::strtol(q, &end, 10);
+            ok = end != q && *end == 0;
+        }
+        if (!ok) { if (err && err->empty()) *err = "liste de copies invalide : " + p + " (ex. 1,3-5)"; continue; }
+        if (n >= std::min(a, b) && n <= std::max(a, b)) in = true;
+    }
+    return !any || in;
+}
+
 std::string substText(const std::string& t, const Subst& s) {
-    return substImpl(s.index.empty() ? t : shiftIndices(t, s.index, s.n, s.units, s.warn, s.params), s, false);
+    std::string o = substImpl(s.index.empty() ? t : shiftIndices(t, s.index, s.n, s.units, s.warn, s.params), s, false);
+    return s.raw.empty() ? o : rawReplace(o, s.raw);
 }
 
 std::string substXml(const std::string& x, const Subst& sb) {
@@ -1162,7 +1211,7 @@ std::string substXml(const std::string& x, const Subst& sb) {
             if (e == std::string::npos) e = x.size();
             std::string chunk = x.substr(i, e - i);
             if (!sb.index.empty()) chunk = shiftIndices(chunk, sb.index, sb.n, sb.units, sb.warn, sb.params);
-            o += substImpl(chunk, sb, true);
+            o += sb.raw.empty() ? substImpl(chunk, sb, true) : rawReplace(substImpl(chunk, sb, true), sb.raw);
             i = e;
             continue;
         }
@@ -1183,7 +1232,7 @@ std::string substXml(const std::string& x, const Subst& sb) {
                 o += c;
                 std::string val = x.substr(j + 1, z - j - 1);
                 if (!sb.index.empty()) val = shiftIndices(val, sb.index, sb.n, sb.units, sb.warn, sb.params);
-                o += substImpl(val, sb, true);
+                o += sb.raw.empty() ? substImpl(val, sb, true) : rawReplace(substImpl(val, sb, true), sb.raw);
                 if (z < x.size()) o += x[z];
                 j = z + 1;
                 continue;
@@ -1266,6 +1315,30 @@ std::string insertLines(const std::string& text, int line, const std::string& ad
         return t + a;
     }
     return text.substr(0, at) + a + text.substr(at);
+}
+
+std::string insertLinesAt(const std::string& text, std::vector<std::pair<int, std::string>> ins) {
+    std::vector<size_t> starts;
+    if (!text.empty()) starts.push_back(0);
+    for (size_t i = 0; i + 1 < text.size(); ++i) if (text[i] == '\n') starts.push_back(i + 1);
+    int n = (int)starts.size();
+    for (auto& x : ins) x.first = std::clamp(x.first, 0, n);
+    // à ligne égale, l'ordre de la liste est gardé
+    std::stable_sort(ins.begin(), ins.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::string out;
+    out.reserve(text.size());
+    size_t pos = 0;
+    for (auto& [line, add] : ins) {
+        if (add.empty()) continue;
+        size_t at = line >= n ? text.size() : starts[line];
+        out.append(text, pos, at - pos);
+        pos = at;
+        if (!out.empty() && out.back() != '\n') out += '\n';
+        out += add;
+        if (out.back() != '\n') out += '\n';
+    }
+    out.append(text, pos, std::string::npos);
+    return out;
 }
 
 int Project::moveSectionTo(int seg, const std::string& unit, std::string& err) {

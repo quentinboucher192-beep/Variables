@@ -256,6 +256,13 @@ public:
 	Coordinates CoordinatesAtScreenPos(const ImVec2& aPosition) const { return ScreenPosToCoordinates(aPosition); }
 	std::string WordUnderCursor() const { return GetWordUnderCursor(); }
 
+	// Zoom (Ctrl + molette, Ctrl+0 = 100 %) et lignes marquées (paquets)
+	void SetZoom(float aZoom) { mZoom = aZoom < 0.5f ? 0.5f : (aZoom > 4.0f ? 4.0f : aZoom); }
+	float GetZoom() const { return mZoom; }
+	void SetZoomable(bool aValue) { mZoomable = aValue; }
+	void SetMarkedLines(const std::vector<std::pair<int, int>>& aRanges, ImU32 aColor) { mMarked = aRanges; mMarkedColor = aColor; }
+	const std::vector<std::pair<int, int>>& GetMarkedLines() const { return mMarked; }
+
 	void Copy();
 	void Cut();
 	void Paste();
@@ -374,6 +381,11 @@ private:
 	bool mHandleKeyboardInputs;
 	bool mHandleMouseInputs;
 	bool mIgnoreImGuiChild;
+	float mZoom = 1.0f;
+	bool mZoomable = true;
+	std::vector<std::pair<int, int>> mMarked;
+	ImU32 mMarkedColor = 0;
+	ImVec2 mLastOrigin = ImVec2(0, 0);
 	bool mShowWhitespaces;
 
 	Palette mPaletteBase;

@@ -3149,10 +3149,13 @@ void helpWindow() {
             helpText("Proposer : ajoute les morceaux de noms numérotés trouvés dans le code. Remplir en série : ligne 1 = fragment + 1, ligne 2 = + 2… (ANT01 → ANT02, ANT03 ; E64A → E64B, E64C). Coller depuis Excel : une ligne par copie, une colonne par fragment, avec en option une première colonne pour le nom de la section (ou la section cible).");
             helpText("L'aperçu montre le code de la copie choisie et les noms inconnus du projet que la substitution a créés (variable non déclarée, membre public absent d'une unité) : à déclarer ou à corriger avant de créer. La colonne État signale les noms invalides ou déjà pris. Ctrl+Z défait toutes les copies d'un coup.");
             helpText("Clic droit : dans le code ST (section, action / transition SFC, DFB) → couper, copier, coller, « Copies ×N de la sélection », « Copier la sélection vers », « Chercher … dans le code », et le menu de la section ; dans un schéma LD (sur une cellule) ou un Grafcet → « Copies ×N de cette section » et le menu de la section.");
-            helpText("Où insérer (code ajouté à des sections existantes) : à la fin, au début, à la ligne N (les mêmes lignes dans chaque section), juste après ou juste avant la sélection d'origine. Depuis une sélection, les copies vont par défaut dans la même section, juste après la sélection, dans l'ordre des lignes ; « Toutes dans … » remet toutes les copies dans la section d'origine.");
+            helpText("Où insérer (code ajouté à des sections existantes) : à la fin, au début, à la ligne N (les mêmes lignes dans chaque section), juste après la sélection, ou aux mêmes lignes (les copies prennent la place des lignes d'origine, qui descendent). Depuis une sélection, les copies vont par défaut dans la même section, juste après la sélection, dans l'ordre des lignes ; « Toutes dans … » remet toutes les copies dans la section d'origine.");
+            helpText("Paquets : dans le code ST, Ctrl + glisser ajoute un paquet de lignes (surligné en ambre), Ctrl + clic ajoute ou retire une ligne ; une sélection faite avant devient le premier paquet. Échap ou « Effacer les paquets » les retire ; ils disparaissent aussi dès que le code change. « Copies ×N des X paquets » copie tous les paquets ensemble (un éditeur par paquet dans la fenêtre) : à la fin (copie 1 = tous les paquets, puis copie 2…), juste après chaque paquet (sous chaque paquet, ses copies 1, 2, 3…), ou aux mêmes lignes (avant chaque paquet).");
+            helpText("Remplacements bruts : « + Remplacement brut » remplace un texte exact (majuscules comprises), en dernier, dans le résultat de chaque copie : utile pour un changement simple sans fragment (ex. « := FALSE » → « := TRUE »). Remplacer par : texte ou =formule (N(), $PARAMÈTRES). Copies : vide = toutes, ou 2 / 1,3-5 pour certaines copies seulement. Case Regex : expression régulière, $1 $2… reprennent les groupes (MW(\\d+) → MD$1).");
             helpText("Choisir une variable : le bouton « … » à côté d'un fragment ouvre la liste des noms du code source avec une recherche (tapez une partie du nom, Entrée prend le premier). La section cible (ajout de code) a aussi sa recherche.");
             helpText("Formules : une case (nom, fragment) qui commence par = est calculée pour chaque copie, comme dans la grille, avec N() = numéro de la copie (1, 2…). Ex. =CONCAT(\"ANT\";TEXTE(N()+1;\"00\")) donne ANT02, ANT03… ; =100+N() donne 101, 102…");
             helpText("Paramètres : « + Paramètre » crée un $NOM (valeur : nombre, texte, ou =formule avec N()) utilisable dans toutes les formules de la fenêtre : noms, fragments, indices. Ex. $PAS = 10, $BASE = =100*N(), fragment =CONCAT(\"ANT\";TEXTE($BASE;\"000\")).");
+            helpText("Zoom : Ctrl + molette dans le code ST, l'aperçu et le code de la fenêtre Copies, un schéma LD ou un Grafcet ; Ctrl+0 ou un clic sur le pourcentage revient à 100 %. Quand une fenêtre (Copies, Rechercher, Aide…) est ouverte, ce qui est dessous devient un peu transparent, d'autant plus qu'il y a de fenêtres empilées.");
             helpText("Indices de tableaux : « + Indices d'un tableau… » ouvre la liste des tableaux du code (avec recherche). Ses indices d'origine s'affichent (nombre d'accès, valeur dans les premières copies). Réglage pour tout le tableau, et pour chaque indice si besoin : À la suite (+ N() × étendue des indices d'origine : [2] [3] → [4] [5], puis [6] [7]), Pas (+ N() × pas, ex. 10 ou $PAS), Constante (même indice partout, ou =50+N()), Formule (INDICE() = indice d'origine, N(), $MIN, $MAX, $NB, $ETENDUE, $RANG = rang de l'indice, vos $PARAMÈTRES), Inchangé. Un indice calculé (WCOMM[I]) devient WCOMM[I + 10] si le réglage ajoute une constante ; sinon il est laissé tel quel et signalé. Seule la première dimension change ; code, contacts et blocs LD sont concernés.");
             break;
     }
@@ -3213,6 +3216,44 @@ void init(float dpiScale) {
 }
 
 void openPath(const std::string& path) { guardThen(Pending::OpenRecent, path); }
+
+// Fenêtres de dialogue ouvertes : ce qui est dessous devient un peu transparent, d'autant plus
+// qu'il y a de dialogues empilés au-dessus (profondeur). Une fenêtre non modale ne fait pas
+// pâlir la fenêtre où l'on travaille (celle qui a le focus).
+void afterRender() {
+    ImGuiContext& g = *GImGui;
+    auto isDialog = [](ImGuiWindow* w) {
+        if (w->Flags & ImGuiWindowFlags_Modal) return true;
+        if (w->Flags & (ImGuiWindowFlags_Popup | ImGuiWindowFlags_Tooltip | ImGuiWindowFlags_ChildWindow | ImGuiWindowFlags_ChildMenu)) return false;
+        return !(w->Flags & ImGuiWindowFlags_NoBringToFrontOnFocus);
+    };
+    ImGuiWindow* focus = g.NavWindow ? g.NavWindow->RootWindow : nullptr;
+    std::vector<ImGuiWindow*> roots;
+    for (ImGuiWindow* w : g.Windows)
+        if (w->Active && !w->Hidden && w->RootWindow == w) roots.push_back(w);
+    std::map<ImGuiWindow*, float> alpha;
+    for (size_t i = 0; i < roots.size(); ++i) {
+        int depth = 0;
+        for (size_t j = i + 1; j < roots.size(); ++j) {
+            ImGuiWindow* d = roots[j];
+            if (!isDialog(d)) continue;
+            if (!(d->Flags & ImGuiWindowFlags_Modal) && roots[i] == focus) continue;
+            ++depth;
+        }
+        if (depth > 0) alpha[roots[i]] = std::max(0.45f, std::pow(0.8f, (float)depth));
+    }
+    if (alpha.empty()) return;
+    for (ImGuiWindow* w : g.Windows) {
+        if (!w->Active || w->Hidden || !w->DrawList) continue;
+        auto it = alpha.find(w->RootWindow);
+        if (it == alpha.end()) continue;
+        float a = it->second;
+        for (ImDrawVert& v : w->DrawList->VtxBuffer) {
+            unsigned int ca = (v.col >> IM_COL32_A_SHIFT) & 0xFF;
+            v.col = (v.col & ~IM_COL32_A_MASK) | ((ImU32)(ca * a + 0.5f) << IM_COL32_A_SHIFT);
+        }
+    }
+}
 
 void frame() {
     for (auto& f : plat::takeDroppedFiles()) { openPath(f); break; }

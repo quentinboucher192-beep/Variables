@@ -116,6 +116,7 @@ int main(int argc, char** argv) {
         ImGui::NewFrame();
         app::frame();
         ImGui::Render();
+        app::afterRender();
         int dw, dh;
         SDL_GL_GetDrawableSize(g_window, &dw, &dh);
         glViewport(0, 0, dw, dh);

@@ -1443,6 +1443,40 @@ static void testCopyFormulas(const std::string& zef) {
     CHECK_EQ(insertLines("A;\nB;", 9, "X;"), std::string("A;\nB;\nX;\n"));
     CHECK_EQ(insertLines("A;\nB;", 1, "X;"), std::string("A;\nX;\nB;"));
     CHECK_EQ(insertLines("", 2, "X;"), std::string("X;\n"));
+    // plusieurs insertions d'un coup (paquets) : lignes du texte d'origine
+    CHECK_EQ(insertLinesAt("A;\nB;\nC;\nD;\n", {{1, "A1;\nA2;"}, {3, "C1;\n"}}), std::string("A;\nA1;\nA2;\nB;\nC;\nC1;\nD;\n"));
+    CHECK_EQ(insertLinesAt("A;\nB;\nC;\nD;\n", {{2, "Y;"}, {0, "X;"}}), std::string("X;\nA;\nB;\nY;\nC;\nD;\n"));
+    CHECK_EQ(insertLinesAt("A;\nB;", {{99, "X;"}, {99, "Y;"}, {1, "Z;"}}), std::string("A;\nZ;\nB;\nX;\nY;\n"));
+    CHECK_EQ(insertLinesAt("", {{3, "X;"}, {0, "Y;"}}), std::string("X;\nY;\n"));
+    CHECK_EQ(insertLinesAt("A;\n", {}), std::string("A;\n"));
+    // remplacements bruts
+    CHECK_EQ(rawReplace("a := FALSE; b := FALSE;", {{":= FALSE", ":= TRUE", false}}), std::string("a := TRUE; b := TRUE;"));
+    CHECK_EQ(rawReplace("x false FALSE", {{"FALSE", "1", false}}), std::string("x false 1"));
+    CHECK_EQ(rawReplace("MW10 MW20", {{"MW(\\d+)", "MD$1", true}}), std::string("MD10 MD20"));
+    CHECK_EQ(rawReplace("aaa", {{"a", "aa", false}}), std::string("aaaaaa"));
+    {
+        std::string e;
+        CHECK_EQ(rawReplace("abc", {{"(", "x", true}}, &e), std::string("abc"));
+        CHECK(!e.empty());
+    }
+    CHECK(copyInList("", 7));
+    CHECK(copyInList("1,3-5", 4));
+    CHECK(!copyInList("1,3-5", 2));
+    CHECK(copyInList(" 2 ; 9 ", 9));
+    CHECK(copyInList("5-3", 4));
+    {
+        std::string e;
+        CHECK(!copyInList("x", 1, &e));
+        CHECK(!e.empty());
+    }
+    {
+        Subst sb;
+        sb.from = {"ANT01"};
+        sb.to = {"ANT02"};
+        sb.raw = {{"(* A *)", "(* B *)", false}};
+        CHECK_EQ(substText("ANT01 := 1; (* A *)", sb), std::string("ANT02 := 1; (* B *)"));
+        CHECK_EQ(substXml("<a v=\"(* A *)\">ANT01</a>", sb), std::string("<a v=\"(* B *)\">ANT02</a>"));
+    }
     // déplacer une section dans / hors d'une unité
     std::string text = readAll(zef);
     Project p; Document d;
