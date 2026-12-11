@@ -718,17 +718,17 @@ void TextEditor::HandleKeyboardInputs()
 			Undo();
 		else if (!IsReadOnly() && ctrl && !shift && !alt && ImGui::IsKeyPressed(ImGuiKey_Y))
 			Redo();
-		else if (!ctrl && !alt && ImGui::IsKeyPressed(ImGuiKey_UpArrow))
+		else if (!mCompletionKeys && !ctrl && !alt && ImGui::IsKeyPressed(ImGuiKey_UpArrow))
 			MoveUp(1, shift);
-		else if (!ctrl && !alt && ImGui::IsKeyPressed(ImGuiKey_DownArrow))
+		else if (!mCompletionKeys && !ctrl && !alt && ImGui::IsKeyPressed(ImGuiKey_DownArrow))
 			MoveDown(1, shift);
 		else if (!alt && ImGui::IsKeyPressed(ImGuiKey_LeftArrow))
 			MoveLeft(1, shift, ctrl);
 		else if (!alt && ImGui::IsKeyPressed(ImGuiKey_RightArrow))
 			MoveRight(1, shift, ctrl);
-		else if (!alt && ImGui::IsKeyPressed(ImGuiKey_PageUp))
+		else if (!mCompletionKeys && !alt && ImGui::IsKeyPressed(ImGuiKey_PageUp))
 			MoveUp(GetPageSize() - 4, shift);
-		else if (!alt && ImGui::IsKeyPressed(ImGuiKey_PageDown))
+		else if (!mCompletionKeys && !alt && ImGui::IsKeyPressed(ImGuiKey_PageDown))
 			MoveDown(GetPageSize() - 4, shift);
 		else if (!alt && ctrl && ImGui::IsKeyPressed(ImGuiKey_Home))
 			MoveTop(shift);
@@ -760,7 +760,7 @@ void TextEditor::HandleKeyboardInputs()
 			SelectAll();
 		else if (!IsReadOnly() && !ctrl && !shift && !alt && ImGui::IsKeyPressed(ImGuiKey_Enter))
 			EnterCharacter('\n', false);
-		else if (!IsReadOnly() && !ctrl && !alt && ImGui::IsKeyPressed(ImGuiKey_Tab))
+		else if (!mCompletionKeys && !IsReadOnly() && !ctrl && !alt && ImGui::IsKeyPressed(ImGuiKey_Tab))
 			EnterCharacter('\t', shift);
 
 		if (!IsReadOnly() && !io.InputQueueCharacters.empty())
@@ -768,6 +768,8 @@ void TextEditor::HandleKeyboardInputs()
 			for (int i = 0; i < io.InputQueueCharacters.Size; i++)
 			{
 				auto c = io.InputQueueCharacters[i];
+				if (c == ' ' && ctrl && !alt)
+					continue;   // Ctrl+Espace : réservé à l'aide à la saisie
 				if (c != 0 && (c == '\n' || c >= 32))
 					EnterCharacter(c, shift);
 			}
@@ -880,6 +882,7 @@ void TextEditor::Render()
 
 	ImVec2 cursorScreenPos = ImGui::GetCursorScreenPos();
 	mLastOrigin = cursorScreenPos;
+	mCursorOnScreen = false;
 	auto scrollX = ImGui::GetScrollX();
 	auto scrollY = ImGui::GetScrollY();
 
@@ -976,6 +979,8 @@ void TextEditor::Render()
 
 			if (mState.mCursorPosition.mLine == lineNo)
 			{
+				mCursorScreen = ImVec2(textScreenPos.x + TextDistanceToLineStart(mState.mCursorPosition), lineStartScreenPos.y + mCharAdvance.y);
+				mCursorOnScreen = true;
 				auto focused = ImGui::IsWindowFocused();
 
 				// Highlight the current line (where the cursor is)
@@ -1142,6 +1147,7 @@ void TextEditor::Render(const char* aTitle, const ImVec2& aSize, bool aBorder)
 	if (!mIgnoreImGuiChild)
 		ImGui::BeginChild(aTitle, aSize, aBorder, ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_AlwaysHorizontalScrollbar | ImGuiWindowFlags_NoMove);
 
+	mFocused = ImGui::IsWindowFocused();
 	if (mZoomable)
 	{
 		ImGuiIO& io = ImGui::GetIO();
@@ -1982,6 +1988,49 @@ void TextEditor::Cut()
 			AddUndo(u);
 		}
 	}
+}
+
+std::string TextEditor::GetTextBeforeCursor() const
+{
+	auto c = GetActualCursorCoordinates();
+	std::string out;
+	for (int l = 0; l < c.mLine && l < (int)mLines.size(); ++l)
+	{
+		for (auto& g : mLines[l]) out.push_back((char)g.mChar);
+		out.push_back('\n');
+	}
+	if (c.mLine < (int)mLines.size())
+	{
+		auto& line = mLines[c.mLine];
+		int n = GetCharacterIndex(c);
+		for (int i = 0; i < n && i < (int)line.size(); ++i) out.push_back((char)line[i].mChar);
+	}
+	return out;
+}
+
+void TextEditor::ReplaceRange(const Coordinates& aStart, const Coordinates& aEnd, const std::string& aText)
+{
+	if (IsReadOnly())
+		return;
+	SetSelection(aStart, aEnd);
+	UndoRecord u;
+	u.mBefore = mState;
+	if (HasSelection())
+	{
+		u.mRemoved = GetSelectedText();
+		u.mRemovedStart = mState.mSelectionStart;
+		u.mRemovedEnd = mState.mSelectionEnd;
+		DeleteSelection();
+	}
+	else
+		SetCursorPosition(aStart);
+	u.mAdded = aText;
+	u.mAddedStart = GetActualCursorCoordinates();
+	InsertText(aText);
+	u.mAddedEnd = GetActualCursorCoordinates();
+	u.mAfter = mState;
+	AddUndo(u);
+	mTextChanged = true;
 }
 
 void TextEditor::Paste()

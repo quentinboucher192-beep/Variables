@@ -14,6 +14,7 @@
 #include "../core/sheet.h"
 #include "../core/project.h"
 #include "../core/codesearch.h"
+#include "../core/complete.h"
 #include "../core/xml.h"
 #define IMGUI_DEFINE_MATH_OPERATORS
 #include "imgui.h"
@@ -3155,6 +3156,7 @@ void helpWindow() {
             helpText("Choisir une variable : le bouton « … » à côté d'un fragment ouvre la liste des noms du code source avec une recherche (tapez une partie du nom, Entrée prend le premier). La section cible (ajout de code) a aussi sa recherche.");
             helpText("Formules : une case (nom, fragment) qui commence par = est calculée pour chaque copie, comme dans la grille, avec N() = numéro de la copie (1, 2…). Ex. =CONCAT(\"ANT\";TEXTE(N()+1;\"00\")) donne ANT02, ANT03… ; =100+N() donne 101, 102…");
             helpText("Paramètres : « + Paramètre » crée un $NOM (valeur : nombre, texte, ou =formule avec N()) utilisable dans toutes les formules de la fenêtre : noms, fragments, indices. Ex. $PAS = 10, $BASE = =100*N(), fragment =CONCAT(\"ANT\";TEXTE($BASE;\"000\")).");
+            helpText("Aide à la saisie : en tapant dans le code ST (sections, actions et transitions SFC, DFB, sections d'unités), une liste propose les variables et, après un point, les membres : champs de DDT, entrées / sorties / publiques d'une instance de DFB, broches des blocs (TON.Q, CTU.CV…), variables publiques d'une unité (UNITE.VAR), bits d'un entier (.0…). Profondeur illimitée : ANT01.Q_POMPE.MESURES[i].VALEUR. Tab valide (ou clic), ↑ ↓ choisissent, Échap ferme, Ctrl+Espace ouvre la liste à tout moment. Dans une unité : ses variables d'abord ; dans un DFB : ses paramètres et variables. Rien n'est proposé dans les commentaires et les chaînes. Même aide pour la variable d'un contact / d'une bobine LD et les broches des blocs LD.");
             helpText("Zoom : Ctrl + molette dans le code ST, l'aperçu et le code de la fenêtre Copies, un schéma LD ou un Grafcet ; Ctrl+0 ou un clic sur le pourcentage revient à 100 %. Quand une fenêtre (Copies, Rechercher, Aide…) est ouverte, ce qui est dessous devient un peu transparent, d'autant plus qu'il y a de fenêtres empilées.");
             helpText("Indices de tableaux : « + Indices d'un tableau… » ouvre la liste des tableaux du code (avec recherche). Ses indices d'origine s'affichent (nombre d'accès, valeur dans les premières copies). Réglage pour tout le tableau, et pour chaque indice si besoin : À la suite (+ N() × étendue des indices d'origine : [2] [3] → [4] [5], puis [6] [7]), Pas (+ N() × pas, ex. 10 ou $PAS), Constante (même indice partout, ou =50+N()), Formule (INDICE() = indice d'origine, N(), $MIN, $MAX, $NB, $ETENDUE, $RANG = rang de l'indice, vos $PARAMÈTRES), Inchangé. Un indice calculé (WCOMM[I]) devient WCOMM[I + 10] si le réglage ajoute une constante ; sinon il est laissé tel quel et signalé. Seule la première dimension change ; code, contacts et blocs LD sont concernés.");
             break;

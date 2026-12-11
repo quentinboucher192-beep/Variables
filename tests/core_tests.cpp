@@ -8,6 +8,7 @@
 #include "formula.h"
 #include "project.h"
 #include "codesearch.h"
+#include "complete.h"
 #include "ladder.h"
 #include "sfc.h"
 #include "miniz.h"
@@ -1554,6 +1555,92 @@ static void testUnitVarDocs(const std::string& zef) {
     CHECK(q.saveXef(f) == out);
 }
 
+
+static bool hasItem(const CompResult& r, const std::string& t) {
+    for (auto& i : r.items) if (i.text == t) return true;
+    return false;
+}
+
+static void testComplete() {
+    Document d = Document::empty();
+    d.ddts["ST_POMPE"] = DdtDef{"ST_POMPE", {{"MARCHE", "BOOL", "en marche"}, {"DEFAUT", "BOOL", ""}, {"MESURES", "ARRAY[1..4] OF ST_MESURE", ""}}};
+    d.ddts["ST_MESURE"] = DdtDef{"ST_MESURE", {{"VALEUR", "REAL", ""}, {"ETAT", "WORD", ""}}};
+    DfbDef f;
+    f.name = "DFB_ANT";
+    f.inputs = {{"I_AU", "BOOL", ""}};
+    f.outputs = {{"Q_DEF", "BOOL", ""}, {"Q_POMPE", "ST_POMPE", ""}};
+    f.inouts = {{"IO_X", "INT", ""}};
+    f.publics = {{"P_CYCLE", "TIME", ""}};
+    f.privates = {{"CACHE", "INT", ""}};
+    d.dfbs["DFB_ANT"] = f;
+    auto addVar = [&](const char* n, const char* t) { Variable v; v.name = n; v.type = t; d.add(v); };
+    addVar("ANT01", "DFB_ANT");
+    addVar("POMPES", "ARRAY[1..3] OF ST_POMPE");
+    addVar("TEMPO1", "TON");
+    addVar("MOT", "INT");
+    addVar("ANTENNE_NB", "INT");
+    CompScope sc;
+    sc.doc = &d;
+    sc.locals = {{"LOC_A", "BOOL", "", "privée"}};
+    sc.unitPublics["MESD1"] = {{"CMD", "BOOL", "", "publique"}, {"ETAT_UNITE", "ST_POMPE", "", "publique"}};
+
+    CompResult r = complete(sc, "x := AN");
+    CHECK(r.active);
+    CHECK_EQ(r.prefix, std::string("AN"));
+    CHECK(hasItem(r, "ANT01") && hasItem(r, "ANTENNE_NB"));
+    CHECK_EQ(r.start, (size_t)5);
+    r = complete(sc, "ANT01.");
+    CHECK(r.active && r.prefix.empty());
+    CHECK_EQ(r.ownerType, std::string("DFB_ANT"));
+    CHECK(hasItem(r, "I_AU") && hasItem(r, "Q_DEF") && hasItem(r, "P_CYCLE"));
+    CHECK(!hasItem(r, "CACHE") && !hasItem(r, "IO_X"));          // privées et entrées/sorties : pas depuis l'instance
+    r = complete(sc, "ANT01.Q_POMPE.MESURES[i + 1].VA");               // profondeur : DFB → DDT → tableau → DDT
+    CHECK_EQ(r.ownerType, std::string("ST_MESURE"));
+    CHECK(hasItem(r, "VALEUR") && r.items.size() == 1);
+    r = complete(sc, "IF POMPES[2].");
+    CHECK(hasItem(r, "MARCHE") && hasItem(r, "MESURES"));
+    r = complete(sc, "POMPES[2].MESURES[1].ETAT.");                  // bits d'un WORD
+    CHECK_EQ(r.items.size(), (size_t)16);
+    CHECK(hasItem(r, "0") && hasItem(r, "15"));
+    r = complete(sc, "TEMPO1.");                                     // bloc de bibliothèque
+    CHECK(hasItem(r, "Q") && hasItem(r, "ET") && hasItem(r, "PT"));
+    r = complete(sc, "a := MESD1.");                                 // unité : variables publiques
+    CHECK_EQ(r.ownerType, std::string("unité"));
+    CHECK(hasItem(r, "CMD") && hasItem(r, "ETAT_UNITE"));
+    r = complete(sc, "MESD1.ETAT_UNITE.MA");
+    CHECK(hasItem(r, "MARCHE"));
+    CHECK_EQ(pathType(sc, "MESD1.ETAT_UNITE.MESURES[3].VALEUR"), std::string("REAL"));
+    CHECK_EQ(pathType(sc, "POMPES[1]"), std::string("ST_POMPE"));
+    CHECK(pathType(sc, "POMPES.MARCHE").empty());
+    CHECK(pathType(sc, "INCONNU").empty());
+    r = complete(sc, "POMPES[MO");                                   // dans un indice : variables
+    CHECK(hasItem(r, "MOT"));
+    r = complete(sc, "LOC");
+    CHECK(!r.items.empty() && r.items[0].text == "LOC_A" && r.items[0].kind == CK_LOCAL);
+    r = complete(sc, "x := EN");                                     // « contient » : ANTENNE_NB
+    CHECK(hasItem(r, "ANTENNE_NB"));
+    CHECK(!complete(sc, "x := ").active);                            // rien sans préfixe…
+    CHECK(complete(sc, "x := ", true).items.size() > 5);            // … sauf Ctrl+Espace
+    CHECK(!complete(sc, "x := 1.5").active);
+    CHECK(!complete(sc, "%MW1").active);
+    CHECK(!complete(sc, "T#5").active);
+    CHECK(hasItem(complete(sc, "x := ab"), "ABS"));
+    CHECK(hasItem(complete(sc, "EL"), "ELSIF"));
+    CHECK(inCommentOrString("x := 1; (* ANT"));
+    CHECK(!inCommentOrString("(* c *) ANT"));
+    CHECK(inCommentOrString("s := 'AN"));
+    CHECK(inCommentOrString("x := 1; // AN"));
+    CHECK(!inCommentOrString("// c\nAN"));
+    // DFB : ses propres paramètres, pas les globales
+    CompScope fs;
+    fs.doc = &d;
+    fs.globals = false;
+    fs.locals = {{"CACHE", "INT", "", "privée"}, {"Q_POMPE", "ST_POMPE", "", "sortie"}};
+    r = complete(fs, "AN");
+    CHECK(!hasItem(r, "ANT01"));
+    CHECK(hasItem(complete(fs, "Q_POMPE.DE"), "DEFAUT"));
+}
+
 int main(int argc, char** argv) {
     std::string path = argc > 1 ? argv[1] : "tests/fixtures/variables.XSY";
     testRoundtripSmall();
@@ -1582,6 +1669,7 @@ int main(int argc, char** argv) {
     testSubst(argc > 2 ? argv[2] : "tests/fixtures/projet.XEF", argc > 3 ? argv[3] : "tests/fixtures/unites.ZEF");
     testCopyFormulas(argc > 3 ? argv[3] : "tests/fixtures/unites.ZEF");
     testUnitVarDocs(argc > 3 ? argv[3] : "tests/fixtures/unites.ZEF");
+    testComplete();
     testCodeSearch(argc > 2 ? argv[2] : "tests/fixtures/projet.XEF", argc > 3 ? argv[3] : "tests/fixtures/unites.ZEF");
     std::printf("%d vérifications réussies, %d échec(s)\n", g_ok, g_fail);
     return g_fail ? 1 : 0;

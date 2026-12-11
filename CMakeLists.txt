@@ -15,7 +15,7 @@ endif()
 add_library(miniz STATIC third_party/miniz/miniz.c third_party/miniz/miniz_tdef.c third_party/miniz/miniz_tinfl.c third_party/miniz/miniz_zip.c)
 target_include_directories(miniz PUBLIC third_party/miniz)
 add_library(xsycore STATIC
-  src/core/xml.cpp src/core/types.cpp src/core/document.cpp src/core/formula.cpp src/core/sheet.cpp src/core/project.cpp src/core/ladder.cpp src/core/sfc.cpp src/core/codesearch.cpp)
+  src/core/xml.cpp src/core/types.cpp src/core/document.cpp src/core/formula.cpp src/core/sheet.cpp src/core/project.cpp src/core/ladder.cpp src/core/sfc.cpp src/core/codesearch.cpp src/core/complete.cpp)
 target_include_directories(xsycore PUBLIC src/core)
 target_link_libraries(xsycore PUBLIC miniz)
 

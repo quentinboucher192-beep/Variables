@@ -443,6 +443,259 @@ void zoomBadge(float& z, const char* id) {
     ImGui::PopID();
 }
 
+// ------------------------------------------------------------------ aide à la saisie
+
+// ce qui est visible depuis le code d'un segment : variables de l'unité (ou du DFB), globales, unités
+CompScope compScope(int seg) {
+    CompScope sc;
+    sc.doc = &projSheet().doc;
+    const Segment* s = seg >= 0 && seg < (int)P.p.segs.size() ? &P.p.segs[seg] : nullptr;
+    if (s && s->tag == "FBSource") {
+        sc.globals = false;
+        static const char* gn[G_COUNT] = {"entrée", "sortie", "entrée/sortie", "publique", "privée"};
+        for (int g = 0; g < G_COUNT; ++g)
+            for (auto& f : s->params[g]) sc.locals.push_back({f.name, f.type, f.comment, gn[g]});
+    } else if (s && !s->unit.empty()) {
+        int h = P.p.unitHeader(s->unit);
+        if (h >= 0)
+            for (int i : P.p.unitChildren(h)) {
+                const Segment& g = P.p.segs[i];
+                if (!g.isVarGroup()) continue;
+                const char* gl = g.tag == "publicLocalVariables" ? "publique" : g.tag == "privateLocalVariables" ? "privée"
+                               : g.tag == "inputParameters" ? "entrée" : g.tag == "outputParameters" ? "sortie" : "entrée/sortie";
+                for (auto& f : g.fields) sc.locals.push_back({f.name, f.type, f.comment, gl});
+            }
+    }
+    if (!s || s->tag != "FBSource")
+        for (int h : P.p.units()) {
+            auto& vs = sc.unitPublics[P.p.segs[h].name];
+            for (int i : P.p.unitChildren(h)) {
+                const Segment& g = P.p.segs[i];
+                if (g.tag == "publicLocalVariables") for (auto& f : g.fields) vs.push_back({f.name, f.type, f.comment, "publique"});
+            }
+        }
+    for (int i : P.p.ofTag("EFSource")) sc.functions.push_back(P.p.segs[i].name);
+    return sc;
+}
+
+struct AutoComp {
+    std::string key;                // éditeur concerné
+    bool open = false;
+    CompResult res;
+    int sel = 0, top = 0;
+    TextEditor::Coordinates cur;    // curseur au moment du calcul
+    ImRect rect;                    // liste affichée (image précédente)
+    std::vector<ImRect> rows;
+} AC;
+
+void acClose() { AC.open = false; AC.key.clear(); AC.rows.clear(); AC.rect = ImRect(); }
+
+void acCompute(TextEditor& te, int seg, const std::string& key, bool force) {
+    std::string before = te.GetTextBeforeCursor();
+    if (te.HasSelection() || inCommentOrString(before)) { acClose(); return; }
+    CompResult r = complete(compScope(seg), before, force);
+    bool useless = r.items.empty() || (r.items.size() == 1 && iequals(r.items[0].text, r.prefix) && !force);
+    if (!r.active || useless) { acClose(); return; }
+    AC.key = key;
+    AC.open = true;
+    AC.res = std::move(r);
+    AC.sel = 0;
+    AC.top = 0;
+    AC.cur = te.GetCursorPosition();
+}
+
+void acAccept(TextEditor& te, int i) {
+    if (i < 0 || i >= (int)AC.res.items.size()) return;
+    auto c = te.GetCursorPosition();
+    int n = (int)AC.res.prefix.size();
+    te.ReplaceRange(TextEditor::Coordinates(c.mLine, std::max(0, c.mColumn - n)), c, AC.res.items[i].text);
+    acClose();
+}
+
+const char* acKindTag(int k) {
+    switch (k) {
+        case CK_LOCAL: return "L";
+        case CK_VAR: return "V";
+        case CK_UNIT: return "U";
+        case CK_MEMBER: return "M";
+        case CK_BIT: return "b";
+        case CK_FUNC: return "f";
+        default: return "k";
+    }
+}
+
+// liste dessinée par-dessus tout, sous le curseur ; clic : retenu par l'image suivante (avant l'éditeur)
+void acDraw(TextEditor& te) {
+    AC.rows.clear();
+    AC.rect = ImRect();
+    if (!AC.open || !te.IsCursorOnScreen()) return;
+    const auto& it = AC.res.items;
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    ImFont* f = fMono;
+    float fs = ImGui::GetFontSize() * std::max(0.85f, std::min(1.6f, te.GetZoom()));
+    float rh = fs + 6 * S;
+    int vis = std::min<int>(12, (int)it.size());
+    AC.top = std::clamp(AC.top, std::max(0, AC.sel - vis + 1), AC.sel);
+    float nameW = 0, typeW = 0;
+    for (int i = AC.top; i < AC.top + vis; ++i) {
+        nameW = std::max(nameW, f->CalcTextSizeA(fs, FLT_MAX, 0, it[i].text.c_str()).x);
+        typeW = std::max(typeW, f->CalcTextSizeA(fs, FLT_MAX, 0, it[i].type.c_str()).x);
+    }
+    std::string head = AC.res.owner.empty() ? "" : AC.res.owner + " : " + AC.res.ownerType;
+    const CompItem& cs = it[AC.sel];
+    std::string foot = cs.detail;
+    std::string keys = "Tab : valider · ↑↓ · Échap" + std::string(it.size() > (size_t)vis ? " · " + std::to_string(it.size()) + " propositions" : "");
+    float w = std::clamp(nameW + typeW + 52 * S, 260 * S, 720 * S);
+    w = std::max(w, ImGui::CalcTextSize(keys.c_str()).x + 16 * S);
+    float hh = head.empty() ? 0 : rh, fh = (foot.empty() ? 0 : rh) + ImGui::GetTextLineHeight() + 6 * S;
+    float h = hh + vis * rh + fh + 4 * S;
+    ImVec2 p = te.GetCursorScreenPos() + ImVec2(0, 2 * S);
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    if (p.y + h > vp->WorkPos.y + vp->WorkSize.y) p.y = p.y - h - fs - 8 * S;
+    if (p.x + w > vp->WorkPos.x + vp->WorkSize.x) p.x = vp->WorkPos.x + vp->WorkSize.x - w - 4;
+    AC.rect = ImRect(p, p + ImVec2(w, h));
+    dl->AddRectFilled(p + ImVec2(3, 3), AC.rect.Max + ImVec2(3, 3), IM_COL32(0, 0, 0, 50));
+    dl->AddRectFilled(p, AC.rect.Max, C_LIGHT);
+    dl->AddRect(p, AC.rect.Max, C_ACCENT);
+    float y = p.y + 2 * S;
+    if (!head.empty()) {
+        dl->AddRectFilled(ImVec2(p.x + 1, y - 1 * S), ImVec2(AC.rect.Max.x - 1, y + rh - 2 * S), C_PANEL);
+        dl->AddText(f, fs, ImVec2(p.x + 6 * S, y + 2 * S), C_DIM, head.c_str());
+        y += rh;
+    }
+    ImVec2 m = ImGui::GetMousePos();
+    for (int i = AC.top; i < AC.top + vis; ++i) {
+        ImRect r(ImVec2(p.x + 1, y), ImVec2(AC.rect.Max.x - 1, y + rh));
+        AC.rows.push_back(r);
+        bool sel = i == AC.sel;
+        if (sel) dl->AddRectFilled(r.Min, r.Max, C_ACCENT);
+        else if (r.Contains(m)) dl->AddRectFilled(r.Min, r.Max, C_SEL);
+        ImU32 tc = sel ? C_WHITE : C_TEXT, dc = sel ? C_SEL : C_MID;
+        dl->AddText(f, fs * 0.8f, ImVec2(p.x + 6 * S, y + 3 * S + fs * 0.1f), dc, acKindTag(it[i].kind));
+        dl->AddText(f, fs, ImVec2(p.x + 22 * S, y + 3 * S), tc, it[i].text.c_str());
+        float tw = f->CalcTextSizeA(fs, FLT_MAX, 0, it[i].type.c_str()).x;
+        dl->AddText(f, fs, ImVec2(AC.rect.Max.x - tw - 8 * S, y + 3 * S), dc, it[i].type.c_str());
+        y += rh;
+    }
+    if (!foot.empty()) {
+        dl->PushClipRect(ImVec2(p.x, y), ImVec2(AC.rect.Max.x - 4 * S, y + rh), true);
+        dl->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(p.x + 6 * S, y + 3 * S), C_DIM, foot.c_str());
+        dl->PopClipRect();
+        y += rh;
+    }
+    dl->AddLine(ImVec2(p.x + 1, y), ImVec2(AC.rect.Max.x - 1, y), C_GRID);
+    dl->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(p.x + 6 * S, y + 3 * S), C_MID, keys.c_str());
+}
+
+// avant le rendu de l'éditeur : clic / molette sur la liste (l'éditeur ne doit pas les voir)
+bool acMouseBefore(TextEditor& te) {
+    if (!AC.open || AC.rect.GetWidth() <= 0) return false;
+    ImVec2 m = ImGui::GetMousePos();
+    if (!AC.rect.Contains(m)) return false;
+    ImGuiIO& io = ImGui::GetIO();
+    if (io.MouseWheel != 0) {
+        AC.sel = std::clamp(AC.sel + (io.MouseWheel > 0 ? -1 : 1), 0, (int)AC.res.items.size() - 1);
+        io.MouseWheel = 0;
+    }
+    if (ImGui::IsMouseClicked(0)) {
+        for (size_t r = 0; r < AC.rows.size(); ++r)
+            if (AC.rows[r].Contains(m)) { acAccept(te, AC.top + (int)r); return true; }
+        return true;
+    }
+    return ImGui::IsMouseDown(0) || ImGui::IsMouseReleased(0);
+}
+
+// après le rendu : touches de la liste, recalcul à la frappe. Renvoie true si Échap a été pris.
+bool acAfter(TextEditor& te, int seg, const std::string& key, bool accepted) {
+    ImGuiIO& io = ImGui::GetIO();
+    bool mine = AC.open && AC.key == key;
+    if (!te.IsFocused()) { if (mine) acClose(); return false; }
+    if (mine) {
+        int n = (int)AC.res.items.size();
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) { acClose(); return true; }
+        if (ImGui::IsKeyPressed(ImGuiKey_DownArrow)) AC.sel = std::min(n - 1, AC.sel + 1);
+        if (ImGui::IsKeyPressed(ImGuiKey_UpArrow)) AC.sel = std::max(0, AC.sel - 1);
+        if (ImGui::IsKeyPressed(ImGuiKey_PageDown)) AC.sel = std::min(n - 1, AC.sel + 10);
+        if (ImGui::IsKeyPressed(ImGuiKey_PageUp)) AC.sel = std::max(0, AC.sel - 10);
+        if (ImGui::IsKeyPressed(ImGuiKey_Tab, false) && !io.KeyShift) { acAccept(te, AC.sel); return false; }
+    }
+    if (accepted) return false;
+    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Space, false)) { acCompute(te, seg, key, true); return false; }
+    if (te.IsTextChanged()) {
+        std::string b = te.GetTextBeforeCursor();
+        char c = b.empty() ? 0 : b.back();
+        if (std::isalnum((unsigned char)c) || c == '_' || c == '.' || (mine && !b.empty())) acCompute(te, seg, key, false);
+        else if (mine) acClose();
+    } else if (mine && !(te.GetCursorPosition() == AC.cur)) acClose();
+    return false;
+}
+
+// saisie d'une ligne (variable LD, broche de bloc) avec la même aide : liste sous le champ, Tab / clic
+struct AcLine { const CompResult* res = nullptr; int* sel = nullptr; bool accepted = false; };
+int acLineCb(ImGuiInputTextCallbackData* d) {
+    auto* a = (AcLine*)d->UserData;
+    if (!a->res || a->res->items.empty()) return 0;
+    int n = (int)a->res->items.size();
+    if (d->EventFlag == ImGuiInputTextFlags_CallbackHistory) {
+        if (d->EventKey == ImGuiKey_DownArrow) *a->sel = std::min(n - 1, *a->sel + 1);
+        if (d->EventKey == ImGuiKey_UpArrow) *a->sel = std::max(0, *a->sel - 1);
+    } else if (d->EventFlag == ImGuiInputTextFlags_CallbackCompletion) {
+        const std::string& t = a->res->items[std::clamp(*a->sel, 0, n - 1)].text;
+        int st = (int)a->res->start;
+        if (st <= d->BufTextLen) {
+            d->DeleteChars(st, d->BufTextLen - st);
+            d->InsertChars(st, t.c_str());
+            *a->sel = 0;
+            a->accepted = true;
+        }
+    }
+    return 0;
+}
+
+struct AcLineOut { bool entered = false, picked = false, active = false, deactivated = false, edited = false; };
+
+// champ d'une ligne avec la liste de propositions dessous ; picked : choix à la souris (buf modifié)
+AcLineOut acLineInput(const char* id, char* buf, size_t n, int seg, ImGuiInputTextFlags flags, int maxShown = 12) {
+    static std::string lastId;
+    static int sel = 0;
+    AcLineOut o;
+    CompResult r = complete(compScope(seg), buf, false, 60);
+    bool show = r.active && !r.items.empty() && !(r.items.size() == 1 && iequals(r.items[0].text, r.prefix));
+    if (lastId != id) sel = 0;
+    sel = std::clamp(sel, 0, std::max(0, (int)r.items.size() - 1));
+    AcLine a{&r, &sel};
+    ImGui::SetNextItemWidth(-1);
+    ImGui::PushFont(fMono);
+    o.entered = ImGui::InputText(id, buf, n, flags | ImGuiInputTextFlags_CallbackCompletion | ImGuiInputTextFlags_CallbackHistory, acLineCb, &a);
+    ImGui::PopFont();
+    o.active = ImGui::IsItemActive();
+    o.deactivated = ImGui::IsItemDeactivated();
+    o.edited = ImGui::IsItemDeactivatedAfterEdit();
+    if (o.active) lastId = id;
+    if (show && lastId == id && !a.accepted) {
+        if (!r.owner.empty()) textDim("%s : %s", r.owner.c_str(), r.ownerType.c_str());
+        else textDim("Propositions (Tab : valider, ↑↓) :");
+        ImGui::PushFont(fMono);
+        int shown = std::min<int>(maxShown, (int)r.items.size());
+        int top = std::clamp(sel - shown + 1, 0, std::max(0, (int)r.items.size() - shown));
+        for (int i = top; i < top + shown; ++i) {
+            std::string l = r.items[i].text + "   " + r.items[i].type + "##ac" + std::to_string(i);
+            if (ImGui::Selectable(l.c_str(), i == sel)) {
+                std::string v = std::string(buf, std::min(r.start, std::strlen(buf))) + r.items[i].text;
+                std::snprintf(buf, n, "%s", v.c_str());
+                o.picked = true;
+                sel = 0;
+            }
+            if (ImGui::IsItemHovered() && !r.items[i].detail.empty()) ImGui::SetTooltip("%s", r.items[i].detail.c_str());
+        }
+        ImGui::PopFont();
+        if ((int)r.items.size() > shown) textDim("… %d autres", (int)r.items.size() - shown);
+    }
+    // la liste reste le temps d'un clic dessus, puis disparaît
+    if (!o.active && lastId == id && !ImGui::IsMouseDown(0)) lastId.clear();
+    return o;
+}
+
 // ------------------------------------------------------------------ éditeurs de code
 
 TextEditor& editorFor(const std::string& key, const std::string& text, bool readOnly = false) {
@@ -601,10 +854,21 @@ void codeEditor(int seg, int b, float height) {
     bool pre = selLines(te, pl0, pl1);
     te.SetMarkedLines(packs, IM_COL32(0xE0, 0xA0, 0x20, 0x48));
     te.SetZoom(gCodeZoom);
+    // aide à la saisie : la liste prend ↑ ↓ Tab, et ses clics
+    std::string acKey = edKey(s, b);
+    bool acMine = AC.open && AC.key == acKey;
+    te.SetCompletionKeys(acMine);
+    bool acHad = AC.open;
+    bool acMouse = acMine && acMouseBefore(te);
+    bool acPicked = acHad && !AC.open;
+    if (acMouse) te.SetHandleMouseInputs(false);
     ImGui::PushFont(fMono);
     te.Render(("##code" + edKey(s, b)).c_str(), ImVec2(0, height), true);
     ImGui::PopFont();
+    te.SetHandleMouseInputs(true);
     gCodeZoom = te.GetZoom();
+    bool acEsc = acAfter(te, seg, acKey, acPicked);
+    if (AC.open && AC.key == acKey) acDraw(te);
     // Ctrl + sélection : paquets de lignes (Ctrl + clic sur un paquet : le retire)
     {
         ImGuiIO& io = ImGui::GetIO();
@@ -625,7 +889,7 @@ void codeEditor(int seg, int b, float height) {
                 else addPack(ed, line, line, s.code[b].text);
             } else if (selLines(te, l0, l1)) addPack(ed, l0, l1, s.code[b].text);
         }
-        if (!packs.empty() && ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows) && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) packs.clear();
+        if (!acEsc && !packs.empty() && ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows) && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) packs.clear();
     }
     std::string pop = "##stctx" + edKey(s, b);
     if (ImGui::IsItemHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Right)) {
@@ -640,7 +904,7 @@ void codeEditor(int seg, int b, float height) {
         // la section a pu être déplacée par le sous-menu Section : on s'arrête là pour cette image
         if (seg >= (int)P.p.segs.size() || P.p.segs[seg].name != nm || P.p.segs[seg].unit != un || P.p.segs[seg].tag != tg) return;
     }
-    if (te.IsTextChanged() || changed) {
+    if (te.IsTextChanged() || changed || acPicked) {
         std::string t = edText(te, s.code[b].text);
         if (t != s.code[b].text) {
             if (!P.modified) updateTitle();
@@ -1207,39 +1471,11 @@ void ldBlockDraw(ImDrawList* dl, const LdCell& x, ImVec2 a, float cw, float rh, 
     }
 }
 
-// saisie d'une variable avec propositions tirées de la table des variables
-bool ldVarInput(const char* id, char* buf, size_t n, bool focus) {
-    bool commit = false;
+// saisie d'une variable avec l'aide à la saisie (chemins complets : VAR.MEMBRE[2].X, UNITE.VAR, instance.Q…)
+bool ldVarInput(const char* id, char* buf, size_t n, bool focus, int seg) {
     if (focus) ImGui::SetKeyboardFocusHere();
-    ImGui::SetNextItemWidth(-1);
-    ImGui::PushFont(fMono);
-    if (ImGui::InputText(id, buf, n, ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CharsUppercase)) commit = true;
-    ImGui::PopFont();
-    if (ImGui::IsItemDeactivatedAfterEdit()) commit = true;
-    std::string q = toUpper(buf);
-    if (!q.empty()) {
-        std::vector<const Variable*> hits;
-        for (auto& v : projSheet().doc.vars) {
-            if (toUpper(v.name).find(q) == std::string::npos || iequals(v.name, buf)) continue;
-            hits.push_back(&v);
-        }
-        std::stable_sort(hits.begin(), hits.end(), [](const Variable* a, const Variable* b) {
-            bool ba = iequals(a->type, "BOOL") || iequals(a->type, "EBOOL"), bb = iequals(b->type, "BOOL") || iequals(b->type, "EBOOL");
-            return ba > bb;
-        });
-        if (hits.size() > 12) hits.resize(12);
-        if (!hits.empty()) {
-            textDim("Propositions :");
-            ImGui::PushFont(fMono);
-            for (auto* v : hits) {
-                std::string l = v->name + "   " + v->type;
-                if (ImGui::Selectable(l.c_str())) { std::snprintf(buf, n, "%s", v->name.c_str()); commit = true; }
-                if (ImGui::IsItemHovered() && !v->comment.empty()) ImGui::SetTooltip("%s", v->comment.c_str());
-            }
-            ImGui::PopFont();
-        }
-    }
-    return commit;
+    AcLineOut o = acLineInput(id, buf, n, seg, ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CharsUppercase);
+    return o.entered || o.picked || o.edited;
 }
 
 void ldProps(int seg) {
@@ -1280,14 +1516,17 @@ void ldProps(int seg) {
             if (LE.varFor != me) { std::snprintf(LE.var, sizeof LE.var, "%s", x.var.c_str()); LE.varFor = me; }
             bool f = LE.focusVar;
             LE.focusVar = false;
-            if (ldVarInput("##ldvar", LE.var, sizeof LE.var, f)) {
+            if (ldVarInput("##ldvar", LE.var, sizeof LE.var, f, seg)) {
                 std::string v = trim(LE.var);
                 if (v != x.var) { x.var = v; ldApply(seg, "Variable " + v); }
             }
-            if (!x.var.empty() && x.var.find_first_of(".[%") == std::string::npos && projSheet().doc.indexOfName(x.var) < 0) {
-                ImGui::PushStyleColor(ImGuiCol_Text, v4(C_RED));
-                ImGui::TextWrapped("%s n'existe pas dans la table des variables.", x.var.c_str());
-                ImGui::PopStyleColor();
+            if (!x.var.empty() && x.var[0] != '%') {
+                std::string ty = pathType(compScope(seg), x.var);
+                if (ty.empty()) {
+                    ImGui::PushStyleColor(ImGuiCol_Text, v4(C_RED));
+                    ImGui::TextWrapped("%s : inconnu (ni variable, ni membre).", x.var.c_str());
+                    ImGui::PopStyleColor();
+                } else textDim("Type : %s", ty.c_str());
             }
         } else if (x.k == LdCell::Block) {
             ImGui::Text("Bloc %s", x.blockType.c_str());
@@ -1303,17 +1542,24 @@ void ldProps(int seg) {
                     ImGui::TableNextColumn();
                     ImGui::Text("%s %s", p.input ? "→" : "←", p.formal.c_str());
                     ImGui::TableNextColumn();
-                    char b[160];
-                    std::snprintf(b, sizeof b, "%s", p.value.c_str());
-                    ImGui::SetNextItemWidth(-1);
-                    ImGui::PushFont(fMono);
-                    ImGui::InputText(("##pin" + p.formal).c_str(), b, sizeof b);
-                    ImGui::PopFont();
-                    if (ImGui::IsItemDeactivatedAfterEdit() && p.value != b) {
-                        x.raw = ldSetPin(x.raw, p.formal, p.input, trim(b));
+                    // tampon gardé pendant la saisie de cette broche (l'aide à la saisie lit le texte en cours)
+                    static std::string pinFor;
+                    static char pb[160];
+                    std::string pk = me + "/" + p.formal;
+                    if (pinFor != pk) std::snprintf(pb, sizeof pb, "%s", p.value.c_str());
+                    char tmp[160];
+                    char* buf = pinFor == pk ? pb : tmp;
+                    if (buf == tmp) std::snprintf(tmp, sizeof tmp, "%s", p.value.c_str());
+                    AcLineOut o = acLineInput(("##pin" + p.formal).c_str(), buf, sizeof pb, seg, 0, 8);
+                    if (o.active && pinFor != pk) { pinFor = pk; std::snprintf(pb, sizeof pb, "%s", tmp); }
+                    if ((o.edited || o.picked || o.entered) && p.value != buf) {
+                        std::string nv = trim(buf);
+                        pinFor.clear();
+                        x.raw = ldSetPin(x.raw, p.formal, p.input, nv);
                         ldApply(seg, "Broche " + p.formal);
                         break;
                     }
+                    if (o.deactivated && !ImGui::IsMouseDown(0)) pinFor.clear();
                 }
                 ImGui::EndTable();
             }
@@ -1479,7 +1725,12 @@ void ldEditor(int seg) {
                     auto& v = projSheet().doc.vars[vi];
                     ImGui::SetTooltip("%s : %s%s%s%s%s", v.name.c_str(), v.type.c_str(), v.address.empty() ? "" : "  ", v.address.c_str(),
                                       v.comment.empty() ? "" : "\n", v.comment.c_str());
-                } else ImGui::SetTooltip("%s (absente de la table des variables)", x.var.c_str());
+                } else if (x.var[0] == '%') ImGui::SetTooltip("%s (adresse)", x.var.c_str());
+                else {
+                    std::string ty = pathType(compScope(seg), x.var);
+                    if (ty.empty()) ImGui::SetTooltip("%s (inconnu : ni variable, ni membre)", x.var.c_str());
+                    else ImGui::SetTooltip("%s : %s", x.var.c_str(), ty.c_str());
+                }
             }
         }
     }

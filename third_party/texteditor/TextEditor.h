@@ -263,6 +263,14 @@ public:
 	void SetMarkedLines(const std::vector<std::pair<int, int>>& aRanges, ImU32 aColor) { mMarked = aRanges; mMarkedColor = aColor; }
 	const std::vector<std::pair<int, int>>& GetMarkedLines() const { return mMarked; }
 
+	// Aide à la saisie : quand la liste est ouverte, ↑ ↓ Pg↑ Pg↓ Tab sont laissés à l'application
+	void SetCompletionKeys(bool aValue) { mCompletionKeys = aValue; }
+	ImVec2 GetCursorScreenPos() const { return mCursorScreen; }     // bas gauche du curseur, au dernier rendu
+	bool IsCursorOnScreen() const { return mCursorOnScreen; }
+	bool IsFocused() const { return mFocused; }
+	std::string GetTextBeforeCursor() const;                          // tout le texte jusqu'au curseur
+	void ReplaceRange(const Coordinates& aStart, const Coordinates& aEnd, const std::string& aText);   // annulable
+
 	void Copy();
 	void Cut();
 	void Paste();
@@ -386,6 +394,10 @@ private:
 	std::vector<std::pair<int, int>> mMarked;
 	ImU32 mMarkedColor = 0;
 	ImVec2 mLastOrigin = ImVec2(0, 0);
+	bool mCompletionKeys = false;
+	ImVec2 mCursorScreen = ImVec2(0, 0);
+	bool mCursorOnScreen = false;
+	bool mFocused = false;
 	bool mShowWhitespaces;
 
 	Palette mPaletteBase;
